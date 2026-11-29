@@ -19,15 +19,15 @@ use twinverse_uinput_proto::{
 };
 
 use crate::ffi::{
-    accept4, bind, clock_gettime, connect, fcntl, format_desc_path, format_sock_path, get_errno,
-    physical_bridge_enabled,
-    geteuid, getpid, getsockopt, listen, make_fd_nonblocking, pipe2, poll, pthread_create,
-    pthread_join, real_access, real_close, real_fstat, real_open, real_read, real_write, recv,
-    rename, send, set_errno, socket, socketpair, unlink, PollFd, PthreadT, RecursiveMutex,
-    SockaddrUn, Stat, Timespec, Ucred, AF_UNIX, CLOCK_MONOTONIC, EADDRINUSE, EAGAIN, ECONNREFUSED,
-    EFAULT, EINTR, EINVAL, EIO, ENFILE, ENODEV, ENOENT, ENOSPC, ENOTTY, EWOULDBLOCK, F_GETFL, F_OK,
-    MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, O_CLOEXEC, O_CREAT, O_NONBLOCK, O_RDONLY, O_TRUNC,
-    O_WRONLY, POLLIN, POLLOUT, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_PEERCRED,
+    accept4, clock_gettime, connect, fcntl, format_desc_path, format_sock_path, get_errno,
+    geteuid, getpid, getsockopt, listen, make_fd_nonblocking, physical_bridge_enabled, pipe2,
+    poll, pthread_create, pthread_join, real_access, real_bind, real_close, real_fstat, real_open,
+    real_read, real_write, recv, rename, send, set_errno, socket, socketpair, unlink, PollFd,
+    PthreadT, RecursiveMutex, SockaddrUn, Stat, Timespec, Ucred, AF_UNIX, CLOCK_MONOTONIC,
+    EADDRINUSE, EAGAIN, ECONNREFUSED, EFAULT, EINTR, EINVAL, EIO, ENFILE, ENODEV, ENOENT, ENOSPC,
+    ENOSYS, ENOTTY, EWOULDBLOCK, F_GETFL, F_OK, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, O_CLOEXEC,
+    O_CREAT, O_NONBLOCK, O_RDONLY, O_TRUNC, O_WRONLY, POLLIN, POLLOUT, SOCK_CLOEXEC, SOCK_NONBLOCK,
+    SOCK_STREAM, SOL_SOCKET, SO_PEERCRED,
 };
 
 const MAX_CONSUMERS: usize = UDYN_MAX * 4;
@@ -453,7 +453,14 @@ unsafe fn create_device_locked(tbl: &mut UdynTable, slot_idx: usize) -> c_int {
         if fd < 0 {
             return -1;
         }
-        if bind(
+        let Some(bind_fn) = real_bind() else {
+            if let Some(rc) = real_close() {
+                rc(fd);
+            }
+            set_errno(ENOSYS);
+            return -1;
+        };
+        if bind_fn(
             fd,
             (&addr as *const SockaddrUn) as *const c_void,
             size_of::<SockaddrUn>() as u32,
@@ -465,7 +472,7 @@ unsafe fn create_device_locked(tbl: &mut UdynTable, slot_idx: usize) -> c_int {
                 if format_desc_path(num, &mut desc_path).is_some() {
                     unlink(desc_path.as_ptr() as *const c_char);
                 }
-                if bind(
+                if bind_fn(
                     fd,
                     (&addr as *const SockaddrUn) as *const c_void,
                     size_of::<SockaddrUn>() as u32,

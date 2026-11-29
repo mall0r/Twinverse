@@ -7,9 +7,11 @@
 mod ffi;
 mod fs_hooks;
 mod inotify;
+mod net_hooks;
 mod uinput;
 
 pub use fs_hooks::*;
+pub use net_hooks::*;
 
 unsafe extern "C" fn init_interposer() {
     ffi::init_logging();

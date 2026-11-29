@@ -1,11 +1,15 @@
 """Tests for userspace /dev/uinput staging, /dev/hidraw* isolation, and CommandBuilder wiring."""
 
+import errno
 import io
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
+
+import pytest
 
 from src.core.config import Config
 from src.core.utils import Utils
@@ -17,6 +21,7 @@ from src.services.virtual_uinput import (
     BRIDGE_BIN_SUBDIR,
     ENV_HIDRAW_FILTER,
     ENV_PHYSICAL_BRIDGE,
+    ENV_SHARE_REMOTE_PLAY_PORT,
     ENV_SOCKET_DIR,
     ENV_VIRTUAL_UINPUT,
     ENV_VIRTUAL_UINPUT_PRELOAD,
@@ -552,3 +557,159 @@ def test_instance_service_wraps_bridge_outside_network_command(monkeypatch, tmp_
     else_branch = shell_cmd.split("else ", 1)[1]
     assert "exec /home/user/.tw-in/bin/twinverse-input-bridge" in else_branch
     assert "-- bwrap" in else_branch
+    assert f"export {ENV_SHARE_REMOTE_PLAY_PORT}=1;" in else_branch
+
+
+def test_command_builder_sets_remote_play_port_sharing_only_on_shared_network(monkeypatch, tmp_path: Path) -> None:
+    """Export TWINVERSE_SHARE_REMOTE_PLAY_PORT=1 only when isolate_network is False."""
+    home = tmp_path / "home_1"
+    home.mkdir()
+    fake_cfg = VirtualUinputConfig(
+        socket_dir=Path("/home/player/.tw-in/sock"),
+        preload_paths=(Path("/home/player/.tw-in/lib64/libtwinverse_uinput.so"),),
+    )
+    monkeypatch.setattr("src.services.cmd_builder.stage_virtual_uinput", lambda *a, **kw: fake_cfg)
+    monkeypatch.setattr("src.services.cmd_builder.find_hidraw_devices_to_mask", lambda *a, **kw: [])
+    monkeypatch.setattr("src.services.cmd_builder.build_webhelper_mounts", lambda *a, **kw: [])
+
+    shared_profile = Profile()
+    shared_profile.isolate_network = False
+    shared_env = _setenv_map(
+        CommandBuilder(shared_profile, {}, _mock_device_manager(), 0, home, None).build_command(["steam"])
+    )
+    assert shared_env[ENV_SHARE_REMOTE_PLAY_PORT] == "1"
+
+    isolated_profile = Profile()
+    isolated_profile.isolate_network = True
+    isolated_env = _setenv_map(
+        CommandBuilder(isolated_profile, {}, _mock_device_manager(), 0, home, None).build_command(["steam"])
+    )
+    assert ENV_SHARE_REMOTE_PLAY_PORT not in isolated_env
+
+
+def test_interposer_shares_udp_27036_and_preserves_tcp_27036() -> None:
+    """Live LD_PRELOAD test: share UDP 27036 with SO_REUSEADDR, fall back on exclusive hold, keep TCP intact."""
+    lib64 = Path(__file__).resolve().parent.parent / "res/native/lib64/libtwinverse_uinput.so"
+    if not lib64.is_file():
+        pytest.skip("res/native/lib64/libtwinverse_uinput.so is not built")
+
+    # Ensure UDP and TCP port 27036 are currently free in this test environment before running.
+    for stype in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+        probe = socket.socket(socket.AF_INET, stype)
+        try:
+            probe.bind(("0.0.0.0", 27036))
+        except OSError:
+            pytest.skip("Port 27036 is currently in use on this host")
+        finally:
+            probe.close()
+
+    base_env = os.environ.copy()
+    base_env["LD_PRELOAD"] = str(lib64)
+    base_env[ENV_SHARE_REMOTE_PLAY_PORT] = "1"
+
+    # 1. Two independent preloaded processes both bind UDP 27036 without explicitly setting SO_REUSEADDR.
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import socket, sys; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+            "s.bind(('0.0.0.0', 27036)); "
+            "print(s.getsockname()[1], s.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), flush=True); "
+            "sys.stdin.read()",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=base_env,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stderr is not None and holder.stdin is not None
+        first_line = holder.stdout.readline().strip()
+        assert first_line == "27036 1", f"first holder failed: {first_line!r} err={holder.stderr.read()!r}"
+
+        second = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                "s.bind(('0.0.0.0', 27036)); "
+                "print(s.getsockname()[1], s.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR))",
+            ],
+            capture_output=True,
+            env=base_env,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert second.stdout.strip() == "27036 1"
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.close()
+        holder.wait(timeout=5)
+
+    # 2. When an un-interposed host socket holds UDP 27036 exclusively, fall back to an ephemeral port.
+    exclusive_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        exclusive_udp.bind(("0.0.0.0", 27036))
+        fallback = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                "s.bind(('0.0.0.0', 27036)); print(s.getsockname()[1])",
+            ],
+            capture_output=True,
+            env=base_env,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        bound_port = int(fallback.stdout.strip())
+        assert bound_port > 0 and bound_port != 27036
+
+        # Without the env var enabled, normal EADDRINUSE behavior is preserved.
+        disabled_env = dict(base_env)
+        disabled_env.pop(ENV_SHARE_REMOTE_PLAY_PORT)
+        disabled = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); " "s.bind(('0.0.0.0', 27036))",
+            ],
+            capture_output=True,
+            env=disabled_env,
+            text=True,
+            timeout=10,
+        )
+        assert disabled.returncode != 0
+    finally:
+        exclusive_udp.close()
+
+    # 3. TCP port 27036 must never be altered so Steam's own 27036 -> 27037 -> 27038 increment still works.
+    tcp_holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        tcp_holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tcp_holder.bind(("0.0.0.0", 27036))
+        tcp_holder.listen(1)
+        tcp_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import socket\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "try:\n"
+                "    s.bind(('0.0.0.0', 27036))\n"
+                "    print('BOUND')\n"
+                "except OSError as e:\n"
+                "    print(e.errno)\n",
+            ],
+            capture_output=True,
+            env=base_env,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert int(tcp_probe.stdout.strip()) == errno.EADDRINUSE
+    finally:
+        tcp_holder.close()

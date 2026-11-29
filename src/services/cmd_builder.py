@@ -16,6 +16,7 @@ from src.services.steam_library import build_shared_steam_mounts
 from src.services.virtual_uinput import (
     ENV_HIDRAW_FILTER,
     ENV_PHYSICAL_BRIDGE,
+    ENV_SHARE_REMOTE_PLAY_PORT,
     ENV_SOCKET_DIR,
     ENV_VIRTUAL_UINPUT,
     ENV_VIRTUAL_UINPUT_PRELOAD,
@@ -385,6 +386,8 @@ stream.rules = [
 
         if virtual_uinput is not None:
             cmd.extend(["--setenv", ENV_SOCKET_DIR, str(virtual_uinput.socket_dir)])
+            if not self.profile.isolate_network:
+                cmd.extend(["--setenv", ENV_SHARE_REMOTE_PLAY_PORT, "1"])
             if self.input_bridge_command is not None:
                 cmd.extend(["--setenv", ENV_PHYSICAL_BRIDGE, "1"])
                 cmd.extend(["--setenv", ENV_HIDRAW_FILTER, "1"])

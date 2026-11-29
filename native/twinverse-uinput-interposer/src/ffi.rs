@@ -14,7 +14,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use twinverse_uinput_proto::{
     cstr_bytes, fmt_u32, hidraw_allow_contains, write_cstr_parts, ENV_DEBUG_LOG,
-    ENV_HIDRAW_FILTER, ENV_PHYSICAL_BRIDGE, ENV_SOCKET_DIR, HIDRAW_ALLOW_BYTES, INPUT_MUTE_BYTES,
+    ENV_HIDRAW_FILTER, ENV_PHYSICAL_BRIDGE, ENV_SHARE_REMOTE_PLAY_PORT, ENV_SOCKET_DIR,
+    HIDRAW_ALLOW_BYTES, INPUT_MUTE_BYTES,
 };
 
 pub type size_t = usize;
@@ -59,10 +60,15 @@ pub const F_SETFL: c_int = 4;
 
 // Socket / poll / clock constants.
 pub const AF_UNIX: c_int = 1;
+pub const AF_INET: c_int = 2;
+pub const AF_INET6: c_int = 10;
 pub const SOCK_STREAM: c_int = 1;
+pub const SOCK_DGRAM: c_int = 2;
 pub const SOCK_NONBLOCK: c_int = 0o4000;
 pub const SOCK_CLOEXEC: c_int = 0o2000000;
 pub const SOL_SOCKET: c_int = 1;
+pub const SO_REUSEADDR: c_int = 2;
+pub const SO_TYPE: c_int = 3;
 pub const SO_PEERCRED: c_int = 17;
 pub const MSG_PEEK: c_int = 0x2;
 pub const MSG_DONTWAIT: c_int = 0x40;
@@ -113,6 +119,25 @@ pub struct PollFd {
 pub struct SockaddrUn {
     pub sun_family: u16,
     pub sun_path: [u8; 108],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockaddrIn {
+    pub sin_family: u16,
+    pub sin_port: u16,
+    pub sin_addr: [u8; 4],
+    pub sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockaddrIn6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
 }
 
 #[repr(C)]
@@ -266,6 +291,10 @@ pub type PthreadT = c_ulong;
 // Compile-time verification against glibc x86_64 and i686 ABI layouts.
 const _: () = {
     assert!(size_of::<SockaddrUn>() == 110);
+    assert!(size_of::<SockaddrIn>() == 16);
+    assert!(offset_of!(SockaddrIn, sin_port) == 2);
+    assert!(size_of::<SockaddrIn6>() == 28);
+    assert!(offset_of!(SockaddrIn6, sin6_port) == 2);
     assert!(size_of::<Ucred>() == 12);
     assert!(size_of::<PollFd>() == 8);
     assert!(size_of::<InotifyEvent>() == 16);
@@ -315,7 +344,6 @@ extern "C" {
     pub fn geteuid() -> uid_t;
     pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     pub fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut [c_int; 2]) -> c_int;
-    pub fn bind(sockfd: c_int, addr: *const c_void, addrlen: socklen_t) -> c_int;
     pub fn listen(sockfd: c_int, backlog: c_int) -> c_int;
     pub fn accept4(
         sockfd: c_int,
@@ -332,6 +360,13 @@ extern "C" {
         optname: c_int,
         optval: *mut c_void,
         optlen: *mut socklen_t,
+    ) -> c_int;
+    pub fn setsockopt(
+        sockfd: c_int,
+        level: c_int,
+        optname: c_int,
+        optval: *const c_void,
+        optlen: socklen_t,
     ) -> c_int;
     pub fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     pub fn pipe2(fds: *mut [c_int; 2], flags: c_int) -> c_int;
@@ -505,6 +540,7 @@ pub type Scandir64Fn = unsafe extern "C" fn(
 pub type InotifyAddWatchFn = unsafe extern "C" fn(c_int, *const c_char, u32) -> c_int;
 pub type InotifyRmWatchFn = unsafe extern "C" fn(c_int, c_int) -> c_int;
 pub type RealpathFn = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char;
+pub type BindFn = unsafe extern "C" fn(c_int, *const c_void, socklen_t) -> c_int;
 
 macro_rules! real_sym {
     ($fn_name:ident, $static_name:ident, $c_name:literal, $ty:ty) => {
@@ -579,6 +615,7 @@ real_sym!(
     InotifyRmWatchFn
 );
 real_sym!(real_realpath, REAL_REALPATH, "realpath", RealpathFn);
+real_sym!(real_bind, REAL_BIND, "bind", BindFn);
 
 /// Pre-resolve frequently used real libc symbols at library load time.
 pub unsafe fn preload_real_symbols() {
@@ -611,6 +648,7 @@ pub unsafe fn preload_real_symbols() {
     let _ = real_inotify_add_watch();
     let _ = real_inotify_rm_watch();
     let _ = real_realpath();
+    let _ = real_bind();
 }
 
 static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -708,6 +746,12 @@ pub unsafe fn physical_bridge_enabled() -> bool {
 #[inline]
 pub unsafe fn hidraw_filter_enabled() -> bool {
     let p = getenv(ENV_HIDRAW_FILTER.as_ptr() as *const c_char);
+    !p.is_null() && *p == b'1' as c_char
+}
+
+#[inline]
+pub unsafe fn share_remote_play_port_enabled() -> bool {
+    let p = getenv(ENV_SHARE_REMOTE_PLAY_PORT.as_ptr() as *const c_char);
     !p.is_null() && *p == b'1' as c_char
 }
 

@@ -42,6 +42,11 @@ pub const ENV_PHYSICAL_BRIDGE: &[u8] = b"TWINVERSE_PHYSICAL_BRIDGE\0";
 /// Environment variable enabling dynamic `/dev/hidraw*` allowlist filtering
 /// backed by `<socket_dir>/tw_hidraw.allow`.
 pub const ENV_HIDRAW_FILTER: &[u8] = b"TWINVERSE_HIDRAW_FILTER\0";
+/// Environment variable enabling shared-network Steam Remote Play discovery
+/// port sharing (`SO_REUSEADDR` on UDP port 27036) in `libtwinverse_uinput.so`.
+pub const ENV_SHARE_REMOTE_PLAY_PORT: &[u8] = b"TWINVERSE_SHARE_REMOTE_PLAY_PORT\0";
+/// Steam Remote Play LAN discovery UDP broadcast port.
+pub const STEAM_REMOTE_PLAY_PORT: u16 = 27036;
 /// Basename of the dynamic hidraw allowlist file inside `ENV_SOCKET_DIR`.
 pub const HIDRAW_ALLOW_FILENAME: &str = "tw_hidraw.allow";
 pub const HIDRAW_ALLOW_BYTES: &[u8] = b"tw_hidraw.allow";

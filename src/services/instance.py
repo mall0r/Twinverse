@@ -37,6 +37,7 @@ from .network import (
 )
 from .steam_library import sync_all_steam_manifests
 from .steam_probe import ClientUpdate, SteamClientProbe
+from .virtual_uinput import ENV_SHARE_REMOTE_PLAY_PORT
 
 logger = logging.getLogger(__name__)
 _PROC_ROOT = Path("/proc")
@@ -599,7 +600,8 @@ class InstanceService:
             inner_script = (
                 f"echo $$; {watcher} "
                 f"if command -v pasta >/dev/null 2>&1; then exec {bridge_prefix}{network_launch}; "
-                f"else {shared_ipc_setup}exec {bridge_prefix}{escaped_command}; fi{redirect}"
+                f"else export {ENV_SHARE_REMOTE_PLAY_PORT}=1; "
+                f"{shared_ipc_setup}exec {bridge_prefix}{escaped_command}; fi{redirect}"
             )
         else:
             logger.info("Instance %s: network isolation disabled; sharing host network", instance_num + 1)
@@ -732,6 +734,8 @@ class InstanceService:
         else:
             if not isolate_network:
                 logger.info("Instance %s: network isolation disabled; sharing host network", instance_num + 1)
+            else:
+                native_env[ENV_SHARE_REMOTE_PLAY_PORT] = "1"
             if not instance_env.get(STEAM_MASTER_IPC_ENV):
                 ipc_address = select_steam_master_ipc_address(instance_num)
                 native_env[STEAM_MASTER_IPC_ENV] = ipc_address
