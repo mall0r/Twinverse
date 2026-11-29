@@ -9,6 +9,7 @@ from src.core.exceptions import TwinverseError
 from src.core.utils import Utils
 from src.models import Profile
 from src.services.device_manager import DeviceManager
+from src.services.host_opener_guard import build_host_opener_mounts
 from src.services.kwin_layout import INSTANCE_ENV
 from src.services.network import steam_private_ip_override
 from src.services.steam_library import build_shared_steam_mounts
@@ -347,6 +348,10 @@ stream.rules = [
                 fix_overlay_focus=self.profile.use_gamescope and self.profile.is_splitscreen_mode,
             )
         )
+
+        # Strip sandbox-only environment variables (LD_PRELOAD, BASH_ENV, TWINVERSE_*)
+        # before host desktop openers forward their environment to systemd --user.
+        cmd.extend(build_host_opener_mounts())
 
         extra_env: Dict = {}
         try:
