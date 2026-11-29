@@ -1,4 +1,4 @@
-"""Tests for sanitizing Twinverse sandbox env vars on host desktop openers."""
+"""Tests for sanitizing Twinverse sandbox env vars and routing Steam URIs locally."""
 
 import json
 import os
@@ -39,7 +39,7 @@ def test_wrapper_strips_twinverse_vars_and_preserves_user_entries(tmp_path):
     _make_env_dumper(real_opener)
 
     wrapper = tmp_path / "wrapper-opener"
-    wrapper.write_text(render_opener_wrapper(str(real_opener)), encoding="utf-8")
+    wrapper.write_text(render_opener_wrapper(str(real_opener), opener_name="xdg-open"), encoding="utf-8")
     wrapper.chmod(0o755)
 
     env = {
@@ -101,7 +101,7 @@ def test_wrapper_unsets_ld_preload_and_bash_env_when_only_twinverse_entries_pres
     _make_env_dumper(real_opener)
 
     wrapper = tmp_path / "wrapper-opener"
-    wrapper.write_text(render_opener_wrapper(str(real_opener)), encoding="utf-8")
+    wrapper.write_text(render_opener_wrapper(str(real_opener), opener_name="kde-open"), encoding="utf-8")
     wrapper.chmod(0o755)
 
     env = {
@@ -119,6 +119,134 @@ def test_wrapper_unsets_ld_preload_and_bash_env_when_only_twinverse_entries_pres
     assert "BASH_ENV" not in out_env
     assert "PRESSURE_VESSEL_FILESYSTEMS_RO" not in out_env
     assert out_env["MANGOHUD_CONFIGFILE"] == "/home/player/.config/MangoHud/custom.conf"
+
+
+@pytest.mark.parametrize(
+    ("opener_name", "args", "expected_url"),
+    [
+        ("xdg-open", ["steam://rungameid/2054970"], "steam://rungameid/2054970"),
+        ("kde-open", ["--", "Steam://open/games"], "Steam://open/games"),
+        ("kioclient", ["exec", "steamlink://rungameid/480"], "steamlink://rungameid/480"),
+        ("gio", ["open", "--", "STEAM://rungameid/2054970"], "STEAM://rungameid/2054970"),
+    ],
+)
+def test_wrapper_routes_steam_urls_to_sandbox_steam_remote(tmp_path, opener_name, args, expected_url):
+    """Steam URIs go straight to the sandbox's steam-runtime-steam-remote without calling host openers."""
+    fake_home = tmp_path / "home"
+    steam_dir = fake_home / ".steam"
+    remote_dir = fake_home / ".steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin"
+    steam_dir.mkdir(parents=True)
+    remote_dir.mkdir(parents=True)
+    os.mkfifo(steam_dir / "steam.pipe")
+
+    remote_log = tmp_path / "remote.json"
+    remote_bin = remote_dir / "steam-runtime-steam-remote"
+    remote_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"open({str(remote_log)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'env': dict(os.environ)}}))\n",
+        encoding="utf-8",
+    )
+    remote_bin.chmod(0o755)
+
+    real_opener = tmp_path / "real-opener"
+    real_opener.write_text("#!/bin/sh\necho HOST_OPENER_SHOULD_NOT_RUN >&2\nexit 99\n", encoding="utf-8")
+    real_opener.chmod(0o755)
+
+    wrapper = tmp_path / opener_name
+    wrapper.write_text(render_opener_wrapper(str(real_opener), opener_name=opener_name), encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(fake_home),
+        "LD_PRELOAD": "/home/player/.tw-in/lib64/libtwinverse_uinput.so",
+        "LD_AUDIT": "/home/player/.local/share/SLSsteam/SLSsteam.so",
+        "TWINVERSE_VIRTUAL_UINPUT": "1",
+    }
+    result = subprocess.run([str(wrapper), *args], env=env, capture_output=True, text=True, check=True)
+    assert "HOST_OPENER_SHOULD_NOT_RUN" not in result.stderr
+
+    payload = json.loads(remote_log.read_text(encoding="utf-8"))
+    assert payload["argv"] == [expected_url]
+    assert "LD_PRELOAD" not in payload["env"]
+    assert "LD_AUDIT" not in payload["env"]
+    assert payload["env"]["HOME"] == str(fake_home)
+
+
+def test_wrapper_steam_url_falls_back_to_sandbox_steam_preserving_env(tmp_path):
+    """When steam-runtime-steam-remote reports Steam is not running, fall back to sandbox ``steam`` with full env."""
+    fake_home = tmp_path / "home"
+    steam_dir = fake_home / ".steam"
+    remote_dir = fake_home / ".steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin"
+    bin_dir = tmp_path / "bin"
+    for directory in (steam_dir, remote_dir, bin_dir):
+        directory.mkdir(parents=True)
+    os.mkfifo(steam_dir / "steam.pipe")
+
+    # Simulate stale steam.pipe where steam-runtime-steam-remote fails with ENXIO.
+    remote_bin = remote_dir / "steam-runtime-steam-remote"
+    remote_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    remote_bin.chmod(0o755)
+
+    fake_steam = bin_dir / "steam"
+    _make_env_dumper(fake_steam)
+
+    real_opener = tmp_path / "real-opener"
+    real_opener.write_text("#!/bin/sh\necho HOST_OPENER_SHOULD_NOT_RUN >&2\nexit 99\n", encoding="utf-8")
+    real_opener.chmod(0o755)
+
+    wrapper = tmp_path / "xdg-open"
+    wrapper.write_text(render_opener_wrapper(str(real_opener), opener_name="xdg-open"), encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(fake_home),
+        "LD_PRELOAD": "/home/player/.tw-in/lib64/libtwinverse_uinput.so",
+        "TWINVERSE_VIRTUAL_UINPUT": "1",
+        "steam_master_ipc_name_override": "127.0.0.1:61116",
+    }
+    result = subprocess.run(
+        [str(wrapper), "steam://rungameid/2054970"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    assert payload["argv"] == ["steam://rungameid/2054970"]
+    assert payload["env"]["TWINVERSE_VIRTUAL_UINPUT"] == "1"
+    assert payload["env"]["steam_master_ipc_name_override"] == "127.0.0.1:61116"
+    assert payload["env"]["LD_PRELOAD"] == "/home/player/.tw-in/lib64/libtwinverse_uinput.so"
+
+
+@pytest.mark.parametrize(
+    ("opener_name", "args"),
+    [
+        ("kioclient", ["copy", "steam://rungameid/2054970", "/tmp/out"]),
+        ("gio", ["info", "steam://rungameid/2054970"]),
+        ("xdg-open", ["https://store.steampowered.com/"]),
+    ],
+)
+def test_wrapper_does_not_hijack_non_open_subcommands_or_http_urls(tmp_path, opener_name, args):
+    """Non-open subcommands and non-Steam URLs still sanitize env and reach the real host opener."""
+    real_opener = tmp_path / "real-opener"
+    _make_env_dumper(real_opener)
+
+    wrapper = tmp_path / opener_name
+    wrapper.write_text(render_opener_wrapper(str(real_opener), opener_name=opener_name), encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path / "home"),
+        "TWINVERSE_VIRTUAL_UINPUT": "1",
+    }
+    result = subprocess.run([str(wrapper), *args], env=env, capture_output=True, text=True, check=True)
+    payload = json.loads(result.stdout)
+    assert payload["argv"] == args
+    assert "TWINVERSE_VIRTUAL_UINPUT" not in payload["env"]
 
 
 def test_discover_host_openers_native_deduplicates_symlinks_and_skips_home(monkeypatch, tmp_path):
@@ -223,8 +351,8 @@ def test_build_host_opener_mounts_emits_ro_bind_pairs_and_wires_into_cmd_builder
     assert f"{REAL_OPENERS_DIR}/xdg-open" in cmd
 
 
-def test_real_bwrap_opener_guard_sanitizes_env_inside_sandbox(monkeypatch, tmp_path):
-    """Integration test: invoking a wrapped opener inside real bwrap strips Twinverse env vars."""
+def test_real_bwrap_opener_guard_sanitizes_env_and_routes_steam_uri(monkeypatch, tmp_path):
+    """Integration test: inside real bwrap, host files sanitize env while steam:// routes to the sandbox."""
     if not shutil.which("bwrap"):
         pytest.skip("bwrap is required for live opener-guard integration test")
 
@@ -236,13 +364,29 @@ def test_real_bwrap_opener_guard_sanitizes_env_inside_sandbox(monkeypatch, tmp_p
     if probe.returncode != 0:
         pytest.skip(f"unprivileged bwrap unavailable: {probe.stderr.strip()}")
 
-    fake_opener = tmp_path / "fake-kde-open"
+    fake_opener = tmp_path / "xdg-open"
     _make_env_dumper(fake_opener)
+
+    host_home = tmp_path / "host_home"
+    inst_home = tmp_path / "inst_home"
+    host_home.mkdir()
+    remote_dir = inst_home / ".steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin"
+    remote_dir.mkdir(parents=True)
+    os.mkfifo(inst_home / ".steam/steam.pipe")
+
+    remote_bin = remote_dir / "steam-runtime-steam-remote"
+    remote_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'print(json.dumps({"via": "steam-remote", "argv": sys.argv[1:], "preload": os.environ.get("LD_PRELOAD")}))\n',
+        encoding="utf-8",
+    )
+    remote_bin.chmod(0o755)
 
     monkeypatch.setattr("src.services.host_opener_guard.discover_host_openers", lambda: [str(fake_opener)])
     mounts = build_host_opener_mounts(cache_dir=tmp_path / "cache")
 
-    bwrap_cmd = [
+    base_bwrap = [
         "bwrap",
         "--dev-bind",
         "/",
@@ -254,7 +398,13 @@ def test_real_bwrap_opener_guard_sanitizes_env_inside_sandbox(monkeypatch, tmp_p
         "/proc",
         "--tmpfs",
         "/tmp",
+        "--bind",
+        str(inst_home),
+        str(host_home),
         *mounts,
+        "--setenv",
+        "HOME",
+        str(host_home),
         "--setenv",
         "LD_PRELOAD",
         "/home/mallor/.tw-in/lib64/libtwinverse_uinput.so:/home/mallor/.tw-in/lib32/libtwinverse_udev.so",
@@ -272,15 +422,29 @@ def test_real_bwrap_opener_guard_sanitizes_env_inside_sandbox(monkeypatch, tmp_p
         "0",
         "--",
         str(fake_opener),
-        "/tmp/test file.ini",
     ]
-    result = subprocess.run(bwrap_cmd, capture_output=True, text=True, check=True)
-    payload = json.loads(result.stdout)
 
-    assert payload["argv"] == ["/tmp/test file.ini"]
-    out_env = payload["env"]
+    # 1. Non-Steam target reaches the real host opener with Twinverse vars stripped.
+    file_result = subprocess.run([*base_bwrap, "/tmp/test file.ini"], capture_output=True, text=True, check=True)
+    file_payload = json.loads(file_result.stdout)
+    assert file_payload["argv"] == ["/tmp/test file.ini"]
+    out_env = file_payload["env"]
     assert "LD_PRELOAD" not in out_env
     assert "BASH_ENV" not in out_env
     assert "TWINVERSE_VIRTUAL_UINPUT" not in out_env
     assert "steam_master_ipc_name_override" not in out_env
     assert "ENABLE_GAMESCOPE_WSI" not in out_env
+
+    # 2. steam:// URI stays inside the sandbox and hits the instance's steam-runtime-steam-remote.
+    steam_result = subprocess.run(
+        [*base_bwrap, "steam://rungameid/2054970"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    steam_payload = json.loads(steam_result.stdout)
+    assert steam_payload == {
+        "via": "steam-remote",
+        "argv": ["steam://rungameid/2054970"],
+        "preload": None,
+    }

@@ -1,12 +1,18 @@
-"""Sanitize Twinverse sandbox environment variables when invoking host desktop openers.
+"""Sanitize Twinverse sandbox environment variables and route Steam URIs locally.
 
 Inside a Bubblewrap sandbox that shares the host session D-Bus, desktop openers
-such as ``xdg-open``, ``kde-open``, ``kioclient`` and ``gio`` forward the
-calling process's environment to host services (for example KDE Plasma 6's
-``systemd --user`` transient units). Without sanitization, newly launched host
-apps inherit sandbox-only variables such as ``LD_PRELOAD`` (``~/.tw-in/...``),
-``BASH_ENV`` (``/tmp/twinverse-webhelper/gate.sh``), ``TWINVERSE_*``, and
-``steam_master_ipc_name_override``.
+such as ``xdg-open``, ``kde-open``, ``kioclient`` and ``gio`` forward requests
+to host services (for example KDE Plasma 6's ``systemd --user`` transient
+units). That creates two sandbox escapes:
+
+1. Newly launched host applications inherit sandbox-only variables such as
+   ``LD_PRELOAD`` (``~/.tw-in/...``), ``BASH_ENV``
+   (``/tmp/twinverse-webhelper/gate.sh``), ``TWINVERSE_*``, and
+   ``steam_master_ipc_name_override``.
+2. ``steam://`` and ``steamlink://`` URIs (for example from co-op launchers or
+   mod managers running inside an instance) are handed off to host desktop
+   entries and end up opening in the host Steam client instead of the sandboxed
+   instance — or failing if an instance ``.desktop`` file points at a host path.
 
 This module stages lightweight POSIX ``/bin/sh`` wrappers into Twinverse's
 cache directory and bind-mounts them over the canonical host opener binaries
@@ -50,6 +56,83 @@ done
 """
 
 _WRAPPER_TEMPLATE = r"""#!/bin/sh
+# Route steam:// and steamlink:// URIs to this sandbox's Steam client so they
+# never escape via host D-Bus/systemd activation to the host Steam instance.
+_tw_opener_name=__OPENER_NAME__
+_tw_steam_url=""
+case "$_tw_opener_name" in
+    xdg-open|kde-open|kde-open5)
+        if [ "$#" -eq 1 ]; then
+            case "$1" in
+                [Ss][Tt][Ee][Aa][Mm]://*|[Ss][Tt][Ee][Aa][Mm][Ll][Ii][Nn][Kk]://*)
+                    _tw_steam_url=$1
+                    ;;
+            esac
+        elif [ "$#" -eq 2 ] && [ "$1" = "--" ]; then
+            case "$2" in
+                [Ss][Tt][Ee][Aa][Mm]://*|[Ss][Tt][Ee][Aa][Mm][Ll][Ii][Nn][Kk]://*)
+                    _tw_steam_url=$2
+                    ;;
+            esac
+        fi
+        ;;
+    kioclient|kioclient5)
+        if [ "$#" -eq 2 ] && [ "$1" = "exec" ]; then
+            case "$2" in
+                [Ss][Tt][Ee][Aa][Mm]://*|[Ss][Tt][Ee][Aa][Mm][Ll][Ii][Nn][Kk]://*)
+                    _tw_steam_url=$2
+                    ;;
+            esac
+        elif [ "$#" -eq 3 ] && [ "$1" = "exec" ] && [ "$2" = "--" ]; then
+            case "$3" in
+                [Ss][Tt][Ee][Aa][Mm]://*|[Ss][Tt][Ee][Aa][Mm][Ll][Ii][Nn][Kk]://*)
+                    _tw_steam_url=$3
+                    ;;
+            esac
+        fi
+        ;;
+    gio)
+        if [ "$#" -eq 2 ] && [ "$1" = "open" ]; then
+            case "$2" in
+                [Ss][Tt][Ee][Aa][Mm]://*|[Ss][Tt][Ee][Aa][Mm][Ll][Ii][Nn][Kk]://*)
+                    _tw_steam_url=$2
+                    ;;
+            esac
+        elif [ "$#" -eq 3 ] && [ "$1" = "open" ] && [ "$2" = "--" ]; then
+            case "$3" in
+                [Ss][Tt][Ee][Aa][Mm]://*|[Ss][Tt][Ee][Aa][Mm][Ll][Ii][Nn][Kk]://*)
+                    _tw_steam_url=$3
+                    ;;
+            esac
+        fi
+        ;;
+esac
+if [ -n "$_tw_steam_url" ]; then
+    if [ -p "${HOME:-}/.steam/steam.pipe" ]; then
+        for _tw_remote in \
+            "${HOME}/.steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-steam-remote" \
+            "${HOME}/.local/share/Steam/ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-steam-remote" \
+            "${HOME}/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/bin/steam-runtime-steam-remote" \
+            "${HOME}/.steam/root/ubuntu12_32/steam-runtime/i386/usr/bin/steam-runtime-steam-remote"; do
+            if [ -x "$_tw_remote" ]; then
+                if (unset LD_PRELOAD LD_AUDIT; exec "$_tw_remote" "$_tw_steam_url") 2>/dev/null; then
+                    exit 0
+                fi
+                break
+            fi
+        done
+    fi
+    if command -v steam >/dev/null 2>&1; then
+        exec steam "$_tw_steam_url"
+    fi
+    if [ -x /usr/lib/steam/steam ]; then
+        exec /usr/lib/steam/steam "$_tw_steam_url"
+    fi
+    if [ -x "${HOME:-}/.local/share/Steam/steam.sh" ]; then
+        exec "${HOME}/.local/share/Steam/steam.sh" "$_tw_steam_url"
+    fi
+fi
+
 # Strip Twinverse sandbox-only variables before invoking the real desktop opener.
 if [ -n "${LD_PRELOAD:-}" ]; then
     _tw_clean_preload=""
@@ -116,6 +199,9 @@ unset \
     gamescope_touch_click_mode \
     GAMESCOPE_LIMITER_FILE \
     ENABLE_GAMESCOPE_WSI \
+    _tw_opener_name \
+    _tw_steam_url \
+    _tw_remote \
     _tw_clean_preload \
     _tw_clean_pv \
     _tw_old_ifs \
@@ -205,9 +291,12 @@ def discover_host_openers(names: tuple[str, ...] = HOST_OPENER_NAMES) -> list[st
     return resolved_paths
 
 
-def render_opener_wrapper(real_target: str) -> str:
+def render_opener_wrapper(real_target: str, opener_name: Optional[str] = None) -> str:
     """Render the POSIX ``/bin/sh`` wrapper script executing ``real_target``."""
-    return _WRAPPER_TEMPLATE.replace("__REAL_TARGET__", shlex.quote(real_target))
+    name = opener_name if opener_name is not None else Path(real_target).name
+    return _WRAPPER_TEMPLATE.replace("__OPENER_NAME__", shlex.quote(name)).replace(
+        "__REAL_TARGET__", shlex.quote(real_target)
+    )
 
 
 def _write_executable_if_changed(target: Path, content: str) -> None:
@@ -258,7 +347,10 @@ def build_host_opener_mounts(cache_dir: Optional[Path] = None) -> list[str]:
         real_target = f"{REAL_OPENERS_DIR}/{unique_name}"
         wrapper_path = staging_dir / unique_name
         try:
-            _write_executable_if_changed(wrapper_path, render_opener_wrapper(real_target))
+            _write_executable_if_changed(
+                wrapper_path,
+                render_opener_wrapper(real_target, opener_name=base_name),
+            )
         except OSError:
             logger.warning("Could not write wrapper for '%s'; skipping", host_binary, exc_info=True)
             continue
