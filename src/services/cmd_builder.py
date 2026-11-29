@@ -251,6 +251,7 @@ stream.rules = [
             "--dev-bind", "/dev", "/dev",
             "--tmpfs", "/dev/shm",
             "--proc", "/proc",
+            "--unshare-pid",
             "--die-with-parent",
             "--tmpfs", "/tmp",
         ]

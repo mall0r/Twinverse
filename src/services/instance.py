@@ -39,6 +39,7 @@ from .steam_library import sync_all_steam_manifests
 from .steam_probe import ClientUpdate, SteamClientProbe
 
 logger = logging.getLogger(__name__)
+_PROC_ROOT = Path("/proc")
 
 # Pure-bash host-side helper used in Flatpak mode to locate the outermost
 # bubblewrap child PID for a running instance process group. Prefers a direct
@@ -53,9 +54,9 @@ host_user=$(readlink /proc/self/ns/user 2>/dev/null || true)
 [ -n "$host_mnt" ] || exit 2
 
 find_once() {
-    local -A ppid_of=() state_of=() children_of=() visited=()
+    local -A ppid_of=() state_of=() comm_of=() children_of=() visited=()
     local -a queue=() direct=() fallback=()
-    local stat_file stat rest ppid pgrp state pid child cur mnt pmnt usr
+    local stat_file stat comm rest ppid pgrp state pid child cur mnt pmnt usr cur_mnt child_mnt child_usr
     local self_pid=$$ self_ppid=$PPID
 
     for stat_file in /proc/[0-9]*/stat; do
@@ -66,10 +67,13 @@ find_once() {
         [ "$pid" -gt 1 ] || continue
         [ "$pid" -eq "$self_pid" ] && continue
         [ "$pid" -eq "$self_ppid" ] && continue
+        comm=${stat#*\(}
+        comm=${comm%)*}
         rest=${stat##*) }
         read -r state ppid pgrp _ <<< "$rest" || continue
         ppid_of[$pid]=$ppid
         state_of[$pid]=$state
+        comm_of[$pid]=$comm
         children_of[$ppid]="${children_of[$ppid]:+${children_of[$ppid]} }$pid"
         if [ "$pgrp" = "$pgid" ] && [ -z "${visited[$pid]:-}" ]; then
             visited[$pid]=1
@@ -112,6 +116,19 @@ find_once() {
     for cur in "${candidates[@]}"; do
         usr=$(readlink "/proc/$cur/ns/user" 2>/dev/null || true)
         if [ "$EUID" -eq 0 ] || { [ -n "$usr" ] && [ "$usr" != "$host_user" ]; }; then
+            if [ "${comm_of[$cur]:-}" = "bwrap" ]; then
+                cur_mnt=$(readlink "/proc/$cur/ns/mnt" 2>/dev/null || true)
+                for child in ${children_of[$cur]:-}; do
+                    [ "${state_of[$child]:-Z}" != "Z" ] || continue
+                    [ "${comm_of[$child]:-}" != "bwrap" ] || continue
+                    child_mnt=$(readlink "/proc/$child/ns/mnt" 2>/dev/null || true)
+                    child_usr=$(readlink "/proc/$child/ns/user" 2>/dev/null || true)
+                    if [ "$child_mnt" = "$cur_mnt" ] && [ "$child_usr" = "$usr" ]; then
+                        printf '%s\n' "$child"
+                        return 0
+                    fi
+                done
+            fi
             printf '%s\n' "$cur"
             return 0
         fi
@@ -143,7 +160,7 @@ if [ ! -d "/proc/$target_pid/ns" ]; then
     exit 1
 fi
 ns_flags=(--target "$target_pid" --preserve-credentials)
-for ns_pair in user:user mnt:mount ipc:ipc net:net; do
+for ns_pair in user:user mnt:mount ipc:ipc net:net pid:pid; do
     ns_file=${ns_pair%%:*}
     ns_opt=${ns_pair#*:}
     self_ns=$(readlink "/proc/self/ns/$ns_file" 2>/dev/null || true)
@@ -871,7 +888,7 @@ class InstanceService:
     def _find_native_sandbox_pid(
         cls,
         pgid: int,
-        proc_root: Path = Path("/proc"),
+        proc_root: Path = _PROC_ROOT,
         euid: Optional[int] = None,
     ) -> tuple[Optional[int], bool]:
         """Locate the outermost bubblewrap child PID for ``pgid`` on the local ``/proc``.
@@ -959,6 +976,26 @@ class InstanceService:
             except OSError:
                 cur_user = ""
             if effective_uid == 0 or (cur_user and cur_user != host_user):
+                # With --unshare-pid, bwrap stays alive as PID 1 inside the sandbox
+                # before execing the app with --setenv applied; prefer its direct
+                # non-bwrap child in the exact same mount/user namespaces.
+                if cls._read_proc_comm(candidate, proc_root=proc_root) == "bwrap":
+                    try:
+                        cur_mnt = os.readlink(proc_root / str(candidate) / "ns" / "mnt")
+                    except OSError:
+                        cur_mnt = ""
+                    for child in children.get(candidate, ()):
+                        if procs[child][2] == "Z":
+                            continue
+                        if cls._read_proc_comm(child, proc_root=proc_root) == "bwrap":
+                            continue
+                        try:
+                            child_mnt = os.readlink(proc_root / str(child) / "ns" / "mnt")
+                            child_user = os.readlink(proc_root / str(child) / "ns" / "user")
+                        except OSError:
+                            continue
+                        if child_mnt == cur_mnt and child_user == cur_user:
+                            return child, False
                 return candidate, False
 
         return None, True
@@ -1158,7 +1195,20 @@ class InstanceService:
                 )
 
     @staticmethod
-    def _read_proc_info(pid_str: str, proc_root: Path = Path("/proc")) -> Optional[tuple[int, int, int, str, int]]:
+    def _read_proc_comm(pid: int, proc_root: Path = _PROC_ROOT) -> str:
+        """Return the process ``comm`` name from ``<proc_root>/<pid>/stat``, or empty string."""
+        try:
+            stat = (proc_root / str(pid) / "stat").read_text()
+        except OSError:
+            return ""
+        open_paren = stat.find("(")
+        close_paren = stat.rfind(")")
+        if open_paren == -1 or close_paren <= open_paren:
+            return ""
+        return stat[open_paren + 1 : close_paren]
+
+    @staticmethod
+    def _read_proc_info(pid_str: str, proc_root: Path = _PROC_ROOT) -> Optional[tuple[int, int, int, str, int]]:
         """Return ``(pid, ppid, pgrp, state, starttime)`` from ``<proc_root>/<pid>/stat``, or None."""
         try:
             stat = (proc_root / pid_str / "stat").read_text()

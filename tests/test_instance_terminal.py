@@ -13,7 +13,11 @@ import pytest
 from src.core import Config, Utils
 from src.core.exceptions import DependencyError, TwinverseError
 from src.models import PlayerInstanceConfig, Profile
-from src.services.instance import _FIND_SANDBOX_PID_SCRIPT, _NSENTER_ATTACH_SCRIPT, InstanceService
+from src.services.instance import (
+    _FIND_SANDBOX_PID_SCRIPT,
+    _NSENTER_ATTACH_SCRIPT,
+    InstanceService,
+)
 from src.services.instance_registry import NATIVE, InstanceRecord
 
 
@@ -74,6 +78,7 @@ def test_terminal_matches_start_except_application(monkeypatch, tmp_path, flatpa
     assert command == start_command[: -len(steam_command)] + ["/usr/bin/konsole", "--separate", "-e", "bash", "-i"]
     assert terminal_env == start_env == {"ENABLE_GAMESCOPE_WSI": "0", "PULSE_SINK": "player-output"}
     assert command[0] == "bwrap"
+    assert "--unshare-pid" in command
     assert "/dev/input/virtual-test" in command
     unused_launch.assert_not_called()
     bind = command.index(str(tmp_path / "player 1"))
@@ -335,6 +340,35 @@ def test_find_native_sandbox_pid_prefers_outer_bwrap_over_nested_sandbox(tmp_pat
     assert InstanceService._find_native_sandbox_pid(101, proc_root=setuid_proc, euid=0) == (200, False)
 
 
+def test_find_native_sandbox_pid_steps_past_unshare_pid_bwrap_reaper(tmp_path):
+    """With --unshare-pid, step past bwrap's PID-1 reaper into the sandbox app child."""
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "self" / "ns").mkdir(parents=True)
+    os.symlink("mnt:[1]", fake_proc / "self" / "ns" / "mnt")
+    os.symlink("user:[1]", fake_proc / "self" / "ns" / "user")
+
+    # Host bwrap -> PID-1 bwrap reaper (mnt:[2]) -> gamescope (mnt:[2]) -> nested srt-bwrap (mnt:[3])
+    _make_fake_proc_entry(fake_proc, 100, "bwrap", "S", 1, 100, "mnt:[1]", "user:[1]")
+    _make_fake_proc_entry(fake_proc, 101, "bwrap", "S", 100, 100, "mnt:[2]", "user:[2]")
+    _make_fake_proc_entry(fake_proc, 199, "exited", "Z", 101, 100, "mnt:[2]", "user:[2]")
+    _make_fake_proc_entry(fake_proc, 200, "gamescope", "S", 101, 100, "mnt:[2]", "user:[2]")
+    _make_fake_proc_entry(fake_proc, 150, "srt-bwrap", "S", 101, 100, "mnt:[3]", "user:[3]")
+
+    assert InstanceService._find_native_sandbox_pid(100, proc_root=fake_proc, euid=1000) == (200, False)
+
+    # Without an app child yet, fall back to the bwrap PID-1 reaper rather than failing or picking srt-bwrap.
+    fallback_proc = tmp_path / "proc_fallback"
+    (fallback_proc / "self" / "ns").mkdir(parents=True)
+    os.symlink("mnt:[1]", fallback_proc / "self" / "ns" / "mnt")
+    os.symlink("user:[1]", fallback_proc / "self" / "ns" / "user")
+    _make_fake_proc_entry(fallback_proc, 100, "bwrap", "S", 1, 100, "mnt:[1]", "user:[1]")
+    _make_fake_proc_entry(fallback_proc, 101, "bwrap", "S", 100, 100, "mnt:[2]", "user:[2]")
+    _make_fake_proc_entry(fallback_proc, 150, "srt-bwrap", "S", 101, 100, "mnt:[3]", "user:[3]")
+
+    assert InstanceService._find_native_sandbox_pid(100, proc_root=fallback_proc, euid=1000) == (101, False)
+    assert "pid:pid" in _NSENTER_ATTACH_SCRIPT
+
+
 def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(tmp_path):
     """Integration test: attach two shells into a live bwrap+OverlayFS sandbox via nsenter without EBUSY."""
     if not (shutil.which("bwrap") and shutil.which("nsenter")):
@@ -371,6 +405,7 @@ def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(tmp_pa
         "/dev",
         "--proc",
         "/proc",
+        "--unshare-pid",
         "--tmpfs",
         "/tmp",
         "--unshare-ipc",
@@ -433,6 +468,7 @@ def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(tmp_pa
                 f"printf 'from-term-{idx}\\n' > shared/term_{idx}.txt\n"
                 "printf 'SPECIAL=%s\\n' \"$TEST_SPECIAL\"\n"
                 "printf 'PRELOAD=%s\\n' \"${LD_PRELOAD:-UNSET}\"\n"
+                "printf 'PIDNS=%s\\n' \"$(readlink /proc/self/ns/pid)\"\n"
                 "exit 0\n"
             )
             for idx in (1, 2)
@@ -451,6 +487,8 @@ def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(tmp_pa
         ]
         outputs = [proc.communicate(script, timeout=10) for proc, script in zip(attach_procs, shell_cmds)]
 
+        expected_pidns = os.readlink(f"/proc/{target_pid}/ns/pid")
+        assert expected_pidns != os.readlink("/proc/self/ns/pid")
         for idx, (proc, (stdout, stderr)) in enumerate(zip(attach_procs, outputs), start=1):
             assert proc.returncode == 0, f"attached terminal {idx} failed: stderr={stderr!r}"
             assert str(host_home) in stdout
@@ -459,6 +497,7 @@ def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(tmp_pa
             assert "lower-layer-ok" in stdout
             assert f"SPECIAL={special_value}" in stdout
             assert "PRELOAD=UNSET" in stdout
+            assert f"PIDNS={expected_pidns}" in stdout
             assert "cannot be preloaded" not in stderr
             assert (upper / f"term_{idx}.txt").read_text(encoding="utf-8") == f"from-term-{idx}\n"
             assert not (lower / f"term_{idx}.txt").exists()
