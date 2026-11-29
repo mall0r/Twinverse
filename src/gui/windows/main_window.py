@@ -53,6 +53,8 @@ class MainWindow(Adw.ApplicationWindow):
             "instance-launch-requested", lambda _w, number: self._presenter.on_instance_launch_requested(number)
         )
         page.connect("devices-refresh-requested", lambda *_: self._presenter.on_devices_refresh_requested())
+        page.connect("mods-refresh-requested", lambda *_: self._presenter.on_mods_refresh_requested())
+        page.connect("toast-requested", lambda _w, message, level: self.show_toast(message, level=level))
         page.connect("summary-changed", lambda *_: self._update_session_summary())
         self.toolbar_view.set_content(page)
 

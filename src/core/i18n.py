@@ -168,6 +168,36 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "player.guest_ip_help_disabled": (
             "Network isolation is disabled in Preferences. Instances share the host network."
         ),
+        "player.mods_section": "Mods",
+        "player.mods_help": (
+            "Overlay extra files on top of installed Steam games only for this player. Host game files stay untouched."
+        ),
+        "player.mods_refresh_tooltip": "Refresh installed games and mod files",
+        "player.mods_game_label": "_Game",
+        "player.mods_no_games": "No Steam games found",
+        "player.mods_add_game": "Add Game",
+        "mods.toggle_tooltip": "Enable or disable mods for {game}",
+        "mods.open_folder": "Open Folder",
+        "mods.open_folder_tooltip": "Open this player's mod folder for {game}",
+        "mods.add_files_tooltip": "Add files to {game} mod folder",
+        "mods.add_folder_tooltip": "Import a folder into {game} mod folder",
+        "mods.remove_tooltip": "Remove {game} mods for this player",
+        "mods.files_empty": "Empty — add files or open folder",
+        "mods.files_count_one": "{count} file",
+        "mods.files_count_many": "{count} files",
+        "mods.disabled_prefix": "Disabled · {summary}",
+        "mods.more_files": "+{count} more",
+        "mods.file_dialog_title": "Select mod files for {game}",
+        "mods.folder_dialog_title": "Select mod folder for {game}",
+        "mods.import_success_one": "Added {count} file to {game}.",
+        "mods.import_success_many": "Added {count} files to {game}.",
+        "mods.import_error": "Could not import mod files for {game}: {error}",
+        "mods.open_error": "Could not open mod folder for {game}.",
+        "mods.confirm_remove_heading": "Remove {game} mods?",
+        "mods.confirm_remove_body": (
+            "This will remove {game} from this player's mods and permanently delete its {count} staged file(s)."
+        ),
+        "mods.confirm_remove_button": "Remove Mods",
         "player.env_section": "Environment variables",
         "player.env_help": "Override variables for this player. Values are kept exactly as entered.",
         "player.env_add": "Add Variable",
@@ -423,6 +453,38 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "player.guest_ip_help_disabled": (
             "O isolamento de rede está desativado nas Preferências. As instâncias compartilham a rede do host."
         ),
+        "player.mods_section": "Mods",
+        "player.mods_help": (
+            "Sobrepõe arquivos extras aos jogos instalados na Steam apenas para este jogador. "
+            "Os arquivos originais do host permanecem intactos."
+        ),
+        "player.mods_refresh_tooltip": "Atualizar jogos instalados e arquivos de mods",
+        "player.mods_game_label": "_Jogo",
+        "player.mods_no_games": "Nenhum jogo Steam encontrado",
+        "player.mods_add_game": "Adicionar Jogo",
+        "mods.toggle_tooltip": "Ativar ou desativar mods para {game}",
+        "mods.open_folder": "Abrir Pasta",
+        "mods.open_folder_tooltip": "Abrir a pasta de mods deste jogador para {game}",
+        "mods.add_files_tooltip": "Adicionar arquivos à pasta de mods de {game}",
+        "mods.add_folder_tooltip": "Importar uma pasta para a pasta de mods de {game}",
+        "mods.remove_tooltip": "Remover mods de {game} para este jogador",
+        "mods.files_empty": "Vazio — adicione arquivos ou abra a pasta",
+        "mods.files_count_one": "{count} arquivo",
+        "mods.files_count_many": "{count} arquivos",
+        "mods.disabled_prefix": "Desativado · {summary}",
+        "mods.more_files": "+{count} mais",
+        "mods.file_dialog_title": "Selecionar arquivos de mod para {game}",
+        "mods.folder_dialog_title": "Selecionar pasta de mod para {game}",
+        "mods.import_success_one": "Adicionado {count} arquivo em {game}.",
+        "mods.import_success_many": "Adicionados {count} arquivos em {game}.",
+        "mods.import_error": "Não foi possível importar os arquivos de mod para {game}: {error}",
+        "mods.open_error": "Não foi possível abrir a pasta de mods de {game}.",
+        "mods.confirm_remove_heading": "Remover mods de {game}?",
+        "mods.confirm_remove_body": (
+            "Isso removerá {game} dos mods deste jogador e apagará permanentemente "
+            "seus {count} arquivo(s) configurados."
+        ),
+        "mods.confirm_remove_button": "Remover Mods",
         "player.env_section": "Variáveis de ambiente",
         "player.env_help": "Sobrescreve variáveis para este jogador. Os valores são mantidos exatamente como digitados.",
         "player.env_add": "Adicionar Variável",

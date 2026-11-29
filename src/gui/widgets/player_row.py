@@ -2,22 +2,39 @@
 
 # flake8: noqa: E402
 
+import logging
 import os
 import weakref
+from pathlib import Path
 from typing import Optional, Sequence
 
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
 
-from gi.repository import Gdk, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
-from src.core.i18n import TRANSLATIONS, t
+from src.core import Config
+from src.core.i18n import TRANSLATIONS, ngettext, t
 from src.core.utils import format_input_device_name
+from src.gui.notifications import ERROR, INFO
 from src.gui.widgets.env_variable_row import EnvVariableRow
+from src.gui.widgets.game_mod_row import GameModRow
 from src.gui.widgets.marquee_label import MarqueeLabel
 from src.gui.widgets.spinner import StudioSpinner
-from src.models import DEFAULT_PLAYER_NAME, PlayerInstanceConfig
+from src.models import DEFAULT_PLAYER_NAME, GameModConfig, PlayerInstanceConfig
+from src.services.game_mods import (
+    InstalledSteamGame,
+    ensure_game_mod_dir,
+    get_player_game_mod_dir,
+    import_paths_to_mod_dir,
+    list_game_mod_files,
+    open_directory_in_file_manager,
+    remove_game_mod_dir,
+)
+
+logger = logging.getLogger(__name__)
 
 # Only a confirmed Steam client is running; a pending launch can be cancelled.
 INSTANCE_IDLE = "idle"
@@ -138,6 +155,8 @@ class PlayerRow(Gtk.Box):
         "status-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "launch-clicked": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
         "refresh-devices-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "mods-refresh-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "toast-requested": (GObject.SignalFlags.RUN_FIRST, None, (str, str)),
     }
 
     def __init__(self, player_num: int, devices_info: dict, **kwargs):
@@ -171,6 +190,9 @@ class PlayerRow(Gtk.Box):
         self._state = INSTANCE_IDLE
         self._status_detail = ""
         self._update_progress: Optional[tuple[str, Optional[int]]] = None
+        self._installed_games: list[InstalledSteamGame] = []
+        self._available_mod_games: list[InstalledSteamGame] = []
+        self._mod_rows: list[GameModRow] = []
         self._env_rows: list[EnvVariableRow] = []
         self._build_ui()
         self._update_button_state()
@@ -193,6 +215,8 @@ class PlayerRow(Gtk.Box):
         self._create_header()
         self._content.append(Gtk.Separator())
         self._create_device_rows()
+        self._content.append(Gtk.Separator())
+        self._create_mods_section()
         self._content.append(Gtk.Separator())
         self._create_env_section()
 
@@ -854,6 +878,49 @@ class PlayerRow(Gtk.Box):
             self._parent_page._sync_audio_assignments()
         self._on_setting_changed()
 
+    def _create_mods_section(self):
+        self.mods_expander = Gtk.Expander()
+        self.mods_expander.add_css_class("inspector-env-expander")
+        self.mods_expander.add_css_class("inspector-mods-expander")
+
+        self.refresh_mods_button = Gtk.Button(icon_name="twinverse-refresh-symbolic", valign=Gtk.Align.CENTER)
+        self.refresh_mods_button.add_css_class("flat")
+        self.refresh_mods_button.add_css_class("inspector-refresh-button")
+        self.refresh_mods_button.set_tooltip_text(t("player.mods_refresh_tooltip"))
+        self.refresh_mods_button.update_property([Gtk.AccessibleProperty.LABEL], [t("player.mods_refresh_tooltip")])
+        self.refresh_mods_button.connect("clicked", self._on_refresh_mods_clicked)
+
+        mods_heading, self._mods_heading_label = self._section_heading(
+            t("player.mods_section"), "twinverse-folder-symbolic", action=self.refresh_mods_button
+        )
+        self.mods_expander.set_label_widget(mods_heading)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        body.set_margin_top(12)
+        self._mods_help = self._help_label(t("player.mods_help"))
+        body.append(self._mods_help)
+
+        picker_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.mods_game_dropdown = self._create_dropdown([t("player.mods_no_games")], on_selected=lambda *_args: None)
+        self.mods_game_dropdown.update_property(
+            [Gtk.AccessibleProperty.LABEL], [t("player.mods_game_label").replace("_", "")]
+        )
+        picker_row.append(self.mods_game_dropdown)
+
+        self.mods_add_button = Gtk.Button(label=t("player.mods_add_game"), valign=Gtk.Align.CENTER)
+        self.mods_add_button.add_css_class("inspector-env-add")
+        self.mods_add_button.connect("clicked", self._on_add_mod_game_clicked)
+        picker_row.append(self.mods_add_button)
+        body.append(picker_row)
+
+        self._mods_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self._mods_box.add_css_class("inspector-mods-list")
+        body.append(self._mods_box)
+
+        self.mods_expander.set_child(body)
+        self._content.append(self.mods_expander)
+        self._rebuild_mods_game_dropdown()
+
     def _create_env_section(self):
         self.env_expander = Gtk.Expander()
         self.env_expander.add_css_class("inspector-env-expander")
@@ -908,6 +975,18 @@ class PlayerRow(Gtk.Box):
             self._guest_ip_label.set_label(t("player.guest_ip_label"))
             self.set_network_isolation_enabled(self._network_isolation_enabled)
 
+            self._mods_heading_label.set_label(t("player.mods_section"))
+            self.refresh_mods_button.set_tooltip_text(t("player.mods_refresh_tooltip"))
+            self.refresh_mods_button.update_property([Gtk.AccessibleProperty.LABEL], [t("player.mods_refresh_tooltip")])
+            self._mods_help.set_text(t("player.mods_help"))
+            self.mods_add_button.set_label(t("player.mods_add_game"))
+            self.mods_game_dropdown.update_property(
+                [Gtk.AccessibleProperty.LABEL], [t("player.mods_game_label").replace("_", "")]
+            )
+            self._rebuild_mods_game_dropdown()
+            for mod_row in self._mod_rows:
+                mod_row.retranslate()
+
             self._env_heading_label.set_label(t("player.env_section"))
             self._env_help.set_text(t("player.env_help"))
             self._env_add_button.set_label(t("player.env_add"))
@@ -956,6 +1035,189 @@ class PlayerRow(Gtk.Box):
             self._update_status_icon()
         finally:
             self._is_loading = was_loading
+
+    def set_installed_games(self, games: Sequence[InstalledSteamGame]) -> None:
+        """Update the list of installed Steam games available for per-player mods."""
+        self._installed_games = list(games)
+        self._rebuild_mods_game_dropdown()
+        self.refresh_mod_files()
+
+    def refresh_mod_files(self) -> None:
+        """Reload staged mod file counts and previews from disk for every mod row."""
+        for mod_row in self._mod_rows:
+            cfg = mod_row.get_config()
+            mod_dir = get_player_game_mod_dir(self._player_num, cfg.library_namespace, cfg.install_dir)
+            mod_row.refresh_files(list_game_mod_files(mod_dir))
+
+    def _configured_mod_keys(self) -> set[tuple[str, str]]:
+        return {(row.get_config().library_namespace, row.get_config().install_dir) for row in self._mod_rows}
+
+    def _rebuild_mods_game_dropdown(self) -> None:
+        configured = self._configured_mod_keys()
+        available = [game for game in self._installed_games if game.key not in configured]
+        self._available_mod_games = available
+        labels = [game.display_name for game in available] if available else [t("player.mods_no_games")]
+        self.mods_game_dropdown.set_model(Gtk.StringList.new(labels))
+        self.mods_game_dropdown.set_selected(0)
+        has_available = bool(available)
+        self.mods_game_dropdown.set_sensitive(has_available)
+        self.mods_add_button.set_sensitive(has_available)
+
+    def _on_refresh_mods_clicked(self, _button):
+        self.refresh_mod_files()
+        self.emit("mods-refresh-requested")
+
+    def _on_add_mod_game_clicked(self, _button):
+        selected_idx = self.mods_game_dropdown.get_selected()
+        if not isinstance(selected_idx, int) or not 0 <= selected_idx < len(self._available_mod_games):
+            return
+        game = self._available_mod_games[selected_idx]
+        config = GameModConfig(
+            INSTALL_DIR=game.install_dir,
+            NAME=game.display_name,
+            LIBRARY_NAMESPACE=game.library_namespace,
+            ENABLED=True,
+        )
+        mod_dir = ensure_game_mod_dir(
+            Config.get_steam_home_path(self._player_num),
+            config.library_namespace,
+            config.install_dir,
+        )
+        self._add_mod_row(config, list_game_mod_files(mod_dir))
+        self._rebuild_mods_game_dropdown()
+        self.mods_expander.set_expanded(True)
+        self._on_setting_changed()
+
+    def _add_mod_row(self, config: GameModConfig, files: Optional[Sequence[str]] = None) -> GameModRow:
+        if files is None:
+            mod_dir = get_player_game_mod_dir(self._player_num, config.library_namespace, config.install_dir)
+            files = list_game_mod_files(mod_dir)
+        mod_row = GameModRow(config, files)
+        mod_row.connect("changed", self._on_setting_changed)
+        mod_row.connect("open-folder-requested", self._on_mod_open_folder_requested)
+        mod_row.connect("add-files-requested", self._on_mod_add_files_requested)
+        mod_row.connect("add-folder-requested", self._on_mod_add_folder_requested)
+        mod_row.connect("remove-requested", self._on_mod_remove_requested)
+        self._mods_box.append(mod_row)
+        self._mod_rows.append(mod_row)
+        return mod_row
+
+    def _mod_dir_for_row(self, mod_row: GameModRow) -> Path:
+        cfg = mod_row.get_config()
+        return get_player_game_mod_dir(self._player_num, cfg.library_namespace, cfg.install_dir)
+
+    def _on_mod_open_folder_requested(self, mod_row: GameModRow):
+        cfg = mod_row.get_config()
+        mod_dir = self._mod_dir_for_row(mod_row)
+        if not open_directory_in_file_manager(mod_dir):
+            self.emit("toast-requested", t("mods.open_error", game=cfg.display_name), ERROR)
+
+    def _on_mod_add_files_requested(self, mod_row: GameModRow):
+        cfg = mod_row.get_config()
+        dialog = Gtk.FileDialog(title=t("mods.file_dialog_title", game=cfg.display_name), modal=True)
+        root = self.get_root()
+        parent = root if isinstance(root, Gtk.Window) else None
+        dialog.open_multiple(parent, None, self._on_mod_files_selected, mod_row)
+
+    def _on_mod_files_selected(self, dialog, result, mod_row: GameModRow):
+        cfg = mod_row.get_config()
+        try:
+            file_list = dialog.open_multiple_finish(result)
+        except GLib.Error as err:
+            if err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                return
+            logger.warning("Failed to select mod files: %s", err)
+            self.emit("toast-requested", t("mods.import_error", game=cfg.display_name, error=str(err)), ERROR)
+            return
+
+        if file_list is None:
+            return
+        sources: list[Path] = []
+        for idx in range(file_list.get_n_items()):
+            item = file_list.get_item(idx)
+            path_str = item.get_path() if item is not None else None
+            if path_str:
+                sources.append(Path(path_str))
+        if sources:
+            self._import_mod_sources(mod_row, sources)
+
+    def _on_mod_add_folder_requested(self, mod_row: GameModRow):
+        cfg = mod_row.get_config()
+        dialog = Gtk.FileDialog(title=t("mods.folder_dialog_title", game=cfg.display_name), modal=True)
+        root = self.get_root()
+        parent = root if isinstance(root, Gtk.Window) else None
+        dialog.select_folder(parent, None, self._on_mod_folder_selected, mod_row)
+
+    def _on_mod_folder_selected(self, dialog, result, mod_row: GameModRow):
+        cfg = mod_row.get_config()
+        try:
+            folder = dialog.select_folder_finish(result)
+        except GLib.Error as err:
+            if err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                return
+            logger.warning("Failed to select mod folder: %s", err)
+            self.emit("toast-requested", t("mods.import_error", game=cfg.display_name, error=str(err)), ERROR)
+            return
+
+        path_str = folder.get_path() if folder is not None else None
+        if path_str:
+            self._import_mod_sources(mod_row, [Path(path_str)])
+
+    def _import_mod_sources(self, mod_row: GameModRow, sources: Sequence[Path]) -> None:
+        cfg = mod_row.get_config()
+        mod_dir = self._mod_dir_for_row(mod_row)
+        try:
+            count = import_paths_to_mod_dir(mod_dir, sources)
+        except Exception as exc:
+            logger.warning("Failed to import mod sources into '%s': %s", mod_dir, exc)
+            self.emit("toast-requested", t("mods.import_error", game=cfg.display_name, error=str(exc)), ERROR)
+            return
+        mod_row.refresh_files(list_game_mod_files(mod_dir))
+        if count > 0:
+            self.emit(
+                "toast-requested",
+                ngettext("mods.import_success_one", "mods.import_success_many", count, game=cfg.display_name),
+                INFO,
+            )
+
+    def _on_mod_remove_requested(self, mod_row: GameModRow):
+        if mod_row not in self._mod_rows:
+            return
+        cfg = mod_row.get_config()
+        mod_dir = self._mod_dir_for_row(mod_row)
+        file_count = len(list_game_mod_files(mod_dir))
+        root = self.get_root()
+        if file_count > 0 and isinstance(root, Gtk.Window):
+            dialog = Adw.AlertDialog(
+                heading=t("mods.confirm_remove_heading", game=cfg.display_name),
+                body=t("mods.confirm_remove_body", game=cfg.display_name, count=file_count),
+            )
+            dialog.add_response("cancel", t("common.cancel"))
+            dialog.add_response("remove", t("mods.confirm_remove_button"))
+            dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            dialog.connect("response", self._on_mod_remove_confirmed, mod_row)
+            dialog.present(root)
+            return
+        self._finalize_mod_row_removal(mod_row)
+
+    def _on_mod_remove_confirmed(self, _dialog, response: str, mod_row: GameModRow):
+        if response == "remove":
+            self._finalize_mod_row_removal(mod_row)
+
+    def _finalize_mod_row_removal(self, mod_row: GameModRow) -> None:
+        if mod_row not in self._mod_rows:
+            return
+        mod_dir = self._mod_dir_for_row(mod_row)
+        try:
+            remove_game_mod_dir(mod_dir)
+        except OSError as exc:
+            logger.warning("Could not remove mod directory '%s': %s", mod_dir, exc)
+        self._mods_box.remove(mod_row)
+        self._mod_rows.remove(mod_row)
+        self._rebuild_mods_game_dropdown()
+        self._on_setting_changed()
 
     def _on_add_env_clicked(self, _button):
         self._add_env_row().key_entry.grab_focus()
@@ -1118,6 +1380,13 @@ class PlayerRow(Gtk.Box):
             self._rebuild_joystick_model(config.physical_device_id, config.physical_device_name)
             self._rebuild_audio_model(config.audio_device_id, config.audio_device_name)
             self.guest_ip_row.set_text(config.guest_ip or "")
+            for mod_row in self._mod_rows:
+                self._mods_box.remove(mod_row)
+            self._mod_rows.clear()
+            for game_mod in config.game_mods or ():
+                self._add_mod_row(game_mod)
+            self._rebuild_mods_game_dropdown()
+            self.mods_expander.set_expanded(bool(self._mod_rows))
             for env_row in self._env_rows:
                 self._env_box.remove(env_row)
             self._env_rows.clear()
@@ -1135,6 +1404,7 @@ class PlayerRow(Gtk.Box):
         selected_audio = self._selected_audio_option()
         audio_id = selected_audio["id"] if selected_audio is not None else None
         audio_name = (selected_audio.get("name") or "").strip() or None if selected_audio is not None else None
+        game_mods = [row.get_config() for row in self._mod_rows] or None
         return PlayerInstanceConfig(
             NAME=self._custom_name,
             PHYSICAL_DEVICE_ID=joystick_id,
@@ -1144,6 +1414,7 @@ class PlayerRow(Gtk.Box):
             AUDIO_DEVICE_NAME=audio_name,
             ENV=self._collect_env_vars(),
             GUEST_IP=self.guest_ip_row.get_text().strip() or None,
+            GAME_MODS=game_mods,
         )
 
     def set_network_isolation_enabled(self, enabled: bool):

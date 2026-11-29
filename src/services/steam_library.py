@@ -31,13 +31,27 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Collection,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from src.core.utils import Utils
+
+if TYPE_CHECKING:
+    from src.models.profile import GameModConfig
 
 logger = logging.getLogger(__name__)
 
 OVERLAY_DIR_NAME = ".tw-overlays"
+MODS_DIR_NAME = ".tw-mods"
 RUNTIME_DIR_NAME = ".tw-runtime"
 LIBRARIES_DIR_NAME = ".tw-libraries"
 
@@ -904,12 +918,85 @@ def _prune_stale_game_upper(upper: Path, visible_host_dir: Path, prev_synced_at_
                 continue
 
 
+def _list_relative_files(root_dir: Path) -> List[str]:
+    """Return sorted POSIX relative file paths inside ``root_dir`` without following symlinks."""
+    if not root_dir.is_dir():
+        return []
+    files: List[str] = []
+    for walk_root, dirs, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+        walk_path = Path(walk_root)
+        kept_dirs: List[str] = []
+        for dirname in dirs:
+            dir_path = walk_path / dirname
+            if dir_path.is_symlink():
+                files.append(dir_path.relative_to(root_dir).as_posix())
+            else:
+                kept_dirs.append(dirname)
+        dirs[:] = kept_dirs
+        for filename in filenames:
+            files.append((walk_path / filename).relative_to(root_dir).as_posix())
+    files.sort()
+    return files
+
+
+def _compute_mod_fingerprint(mod_dir: Optional[Path]) -> Dict[str, List[int]]:
+    """Return a JSON-serializable ``{rel_posix: [size, mtime_ns]}`` map for ``mod_dir``."""
+    if mod_dir is None or not mod_dir.is_dir():
+        return {}
+    fingerprint: Dict[str, List[int]] = {}
+    for rel_posix in _list_relative_files(mod_dir):
+        entry = mod_dir / rel_posix
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        fingerprint[rel_posix] = [int(st.st_size), int(st.st_mtime_ns)]
+    return fingerprint
+
+
+def _prune_empty_parents(start_dir: Path, stop_at: Path) -> None:
+    """Remove empty directories walking upward from ``start_dir`` until ``stop_at``."""
+    current = start_dir
+    while current != stop_at and stop_at in current.parents:
+        try:
+            if not any(current.iterdir()):
+                current.rmdir()
+            else:
+                break
+        except OSError:
+            break
+        current = current.parent
+
+
+def _prune_mod_shadowed_upper(
+    upper: Path,
+    prev_mod_files: Dict[str, List[int]],
+    new_mod_files: Dict[str, List[int]],
+) -> None:
+    """Remove stale ``upper`` files or whiteouts that would shadow new/edited mod files."""
+    if not upper.is_dir() or not new_mod_files:
+        return
+
+    for rel_posix, new_meta in new_mod_files.items():
+        upper_target = upper / rel_posix
+        if not upper_target.exists() and not upper_target.is_symlink():
+            continue
+        changed = prev_mod_files.get(rel_posix) != new_meta
+        if changed or _is_overlay_whiteout(upper_target):
+            if upper_target.is_dir() and not upper_target.is_symlink():
+                _force_rmtree(upper_target)
+            else:
+                _remove_file_if_exists(upper_target)
+            _prune_empty_parents(upper_target.parent, upper)
+
+
 def _prepare_overlay_dirs(
     overlay_root: Path,
     visible_folder: Path,
     manifest: Optional[AppManifestInfo],
     *,
     is_tool: bool,
+    mod_dir: Optional[Path] = None,
 ) -> Tuple[Path, Path]:
     """Prepare ``upper`` and ``work`` directories and invalidate stale upper layers."""
     upper = overlay_root / "upper"
@@ -917,8 +1004,10 @@ def _prepare_overlay_dirs(
     stamp_path = overlay_root / ".stamp.json"
 
     new_stamp = _compute_folder_stamp(visible_folder, manifest, is_tool=is_tool)
+    new_mod_files = _compute_mod_fingerprint(mod_dir) if not is_tool else {}
     prev_stamp: Optional[Dict[str, object]] = None
     prev_synced_at_ns = 0
+    prev_mod_files: Dict[str, List[int]] = {}
     if stamp_path.is_file():
         try:
             loaded = json.loads(stamp_path.read_text(encoding="utf-8"))
@@ -926,8 +1015,15 @@ def _prepare_overlay_dirs(
                 raw_synced = loaded.pop("synced_at_ns", 0)
                 if isinstance(raw_synced, int):
                     prev_synced_at_ns = raw_synced
+                raw_mods = loaded.pop("mod_files", None)
+                if isinstance(raw_mods, dict):
+                    prev_mod_files = {
+                        str(k): [int(v[0]), int(v[1])]
+                        for k, v in raw_mods.items()
+                        if isinstance(v, list) and len(v) == 2
+                    }
                 prev_stamp = loaded
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
             prev_stamp = None
 
     if prev_stamp is not None and prev_stamp != new_stamp:
@@ -944,6 +1040,9 @@ def _prepare_overlay_dirs(
             )
             _prune_stale_game_upper(upper, visible_folder, prev_synced_at_ns)
 
+    if not is_tool and new_mod_files:
+        _prune_mod_shadowed_upper(upper, prev_mod_files, new_mod_files)
+
     # Always recreate an empty workdir so kernel overlayfs never trips on stale
     # state left behind by a force-killed instance.
     _force_rmtree(work)
@@ -952,6 +1051,8 @@ def _prepare_overlay_dirs(
 
     persisted = dict(new_stamp)
     persisted["synced_at_ns"] = time.time_ns()
+    if new_mod_files:
+        persisted["mod_files"] = new_mod_files
     try:
         stamp_path.write_text(json.dumps(persisted, sort_keys=True), encoding="utf-8")
     except OSError as e:
@@ -1001,6 +1102,7 @@ def _mount_shared_folders(
     manifests: Dict[str, AppManifestInfo],
     is_compat_tool: bool,
     use_overlay: bool,
+    enabled_mod_dirs: Optional[Dict[Tuple[str, str], Path]] = None,
 ) -> None:
     """Append ``bwrap`` mount arguments for one collection of shared Steam folders."""
     overlay_ns_root = home_path / OVERLAY_DIR_NAME / namespace
@@ -1016,23 +1118,26 @@ def _mount_shared_folders(
         is_tool = is_steam_tool_folder(visible_folder, is_compat_tool=is_compat_tool)
         manifest = manifests.get(folder_name)
 
+        active_mod_dir: Optional[Path] = None
+        if not is_tool and enabled_mod_dirs:
+            candidate_mod_dir = enabled_mod_dirs.get((namespace, folder_name))
+            if candidate_mod_dir is not None and candidate_mod_dir.is_dir() and _list_relative_files(candidate_mod_dir):
+                active_mod_dir = candidate_mod_dir
+
         if use_overlay:
             upper, work = _prepare_overlay_dirs(
                 overlay_ns_root / key,
                 visible_folder,
                 manifest,
                 is_tool=is_tool,
+                mod_dir=active_mod_dir,
             )
-            plan.bwrap_args.extend(
-                [
-                    "--overlay-src",
-                    str(host_folder),
-                    "--overlay",
-                    str(upper),
-                    str(work),
-                    str(sandbox_dest),
-                ]
-            )
+            # bwrap stacks --overlay-src from bottom (host game) to top (player mods).
+            plan.bwrap_args.extend(["--overlay-src", str(host_folder)])
+            if active_mod_dir is not None:
+                plan.bwrap_args.extend(["--overlay-src", str(active_mod_dir)])
+                logger.info("Mounting per-player mod overlay for '%s' (%s)", folder_name, active_mod_dir)
+            plan.bwrap_args.extend(["--overlay", str(upper), str(work), str(sandbox_dest)])
             if is_steam_linux_runtime(visible_folder):
                 inst_var = home_path / RUNTIME_DIR_NAME / "slr" / f"{namespace}_{key}" / "var"
                 inst_var.mkdir(parents=True, exist_ok=True)
@@ -1041,6 +1146,23 @@ def _mount_shared_folders(
 
         # Fallback when bwrap --overlay is unavailable on this host/filesystem.
         plan.bwrap_args.extend(["--ro-bind", str(host_folder), str(sandbox_dest)])
+
+        if active_mod_dir is not None:
+            skipped_new_files = 0
+            for rel_posix in _list_relative_files(active_mod_dir):
+                target_on_host = visible_folder / rel_posix
+                if target_on_host.exists() and not target_on_host.is_dir():
+                    plan.bwrap_args.extend(
+                        ["--ro-bind", str(active_mod_dir / rel_posix), str(sandbox_dest / rel_posix)]
+                    )
+                else:
+                    skipped_new_files += 1
+            if skipped_new_files:
+                logger.warning(
+                    "Game '%s' has %s new mod file(s) that cannot be added without bwrap --overlay support.",
+                    folder_name,
+                    skipped_new_files,
+                )
 
         if is_proton_folder(visible_folder):
             lock_dir = home_path / RUNTIME_DIR_NAME / "locks"
@@ -1078,9 +1200,23 @@ def build_shared_steam_mounts(
     orig_home: Path,
     sandbox_steam_path: Path,
     host_steam_path: Path,
+    *,
+    player_game_mods: Sequence["GameModConfig"] = (),
 ) -> SteamMountPlan:
     """Build isolated, host-safe ``bwrap`` mounts for primary and external Steam libraries."""
     plan = SteamMountPlan()
+
+    enabled_mod_dirs: Dict[Tuple[str, str], Path] = {}
+    for mod in player_game_mods:
+        if not getattr(mod, "enabled", True):
+            continue
+        namespace = getattr(mod, "library_namespace", "common") or "common"
+        install_dir = getattr(mod, "install_dir", "")
+        if not install_dir:
+            continue
+        enabled_mod_dirs[(namespace, install_dir)] = (
+            home_path / MODS_DIR_NAME / namespace / _safe_folder_key(install_dir)
+        )
 
     visible_common = sandbox_steam_path / "steamapps/common"
     host_common = host_steam_path / "steamapps/common"
@@ -1116,6 +1252,7 @@ def build_shared_steam_mounts(
             manifests=primary_manifests,
             is_compat_tool=False,
             use_overlay=use_overlay,
+            enabled_mod_dirs=enabled_mod_dirs,
         )
 
     if compat_folders:
@@ -1164,6 +1301,7 @@ def build_shared_steam_mounts(
                 manifests=ext_manifests,
                 is_compat_tool=False,
                 use_overlay=use_overlay,
+                enabled_mod_dirs=enabled_mod_dirs,
             )
 
     return plan

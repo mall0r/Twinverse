@@ -32,6 +32,7 @@ from src.services import (
     KdeManager,
     SteamVerifier,
 )
+from src.services.game_mods import discover_installed_steam_games
 from src.services.steam_probe import is_update_progress
 from src.services.virtual_uinput import SOCK_SUBDIR_NAME, STAGED_DIR_NAME
 
@@ -113,6 +114,8 @@ class MainPresenter:
         verification_statuses = self._verification_controller.get_all_statuses()
 
         layout_page = self.window.get_layout_page()
+        if hasattr(layout_page, "set_installed_games"):
+            layout_page.set_installed_games(discover_installed_steam_games())
         layout_page.load_data(profile, devices_info, verification_statuses)
 
         self._show_recovered_instances()
@@ -540,7 +543,14 @@ class MainPresenter:
 
         layout_page = self.window.get_layout_page()
         layout_page.update_devices_info(devices_info)
+        self.on_mods_refresh_requested()
         self._update_launch_button_sensitivity()
+
+    def on_mods_refresh_requested(self):
+        """Refresh installed Steam games and staged mod files across all player rows."""
+        layout_page = self.window.get_layout_page()
+        if hasattr(layout_page, "set_installed_games"):
+            layout_page.set_installed_games(discover_installed_steam_games())
 
     def _schedule_hotplug_refresh(self) -> None:
         """Coalesce background hotplug notifications onto the GTK main loop."""

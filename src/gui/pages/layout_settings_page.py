@@ -29,6 +29,8 @@ class LayoutSettingsPage(Gtk.Box):
         "verification-completed": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "instance-launch-requested": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
         "devices-refresh-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "mods-refresh-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "toast-requested": (GObject.SignalFlags.RUN_FIRST, None, (str, str)),
         "summary-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
@@ -60,6 +62,7 @@ class LayoutSettingsPage(Gtk.Box):
         self._party_players = []
         self._saved_player_configs = {}
         self._verification_statuses = {}
+        self._installed_games = []
         self.player_rows = []
         self._roster_rows = []
         self._roster_names = []
@@ -370,8 +373,15 @@ class LayoutSettingsPage(Gtk.Box):
             finally:
                 self._syncing_roster_selection = False
         self.layout_preview.set_active_player(index)
+        self.player_rows[pos].refresh_mod_files()
         if open_inspector:
             self.inspector_split.set_show_sidebar(True)
+
+    def set_installed_games(self, games):
+        """Propagate discovered Steam games to every player inspector row."""
+        self._installed_games = list(games)
+        for row in self.player_rows:
+            row.set_installed_games(self._installed_games)
 
     def _on_roster_selection_changed(self, _list, row):
         if row is not None and not self._is_loading and not self._syncing_roster_selection:
@@ -444,9 +454,12 @@ class LayoutSettingsPage(Gtk.Box):
         player = PlayerRow(instance_num, devices_info)
         player.set_parent_page(self)
         player.set_network_isolation_enabled(self._network_isolation_enabled)
+        player.set_installed_games(self._installed_games)
         player.connect("settings-changed", self._on_setting_changed)
         player.connect("launch-clicked", lambda _w, number: self.emit("instance-launch-requested", number))
         player.connect("refresh-devices-requested", lambda *_: self.emit("devices-refresh-requested"))
+        player.connect("mods-refresh-requested", lambda *_: self.emit("mods-refresh-requested"))
+        player.connect("toast-requested", lambda _w, message, level: self.emit("toast-requested", message, level))
         player.connect("status-changed", lambda *_: self._sync_roster())
 
         item = Gtk.ListBoxRow()

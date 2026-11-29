@@ -332,11 +332,17 @@ stream.rules = [
         sandbox_steam_path = orig_local / "share/Steam"
         host_steam_path = self._host_steam_path(sandbox_steam_path)
 
+        player_game_mods = (
+            self.profile.get_game_mods_for_instance(instance_idx)
+            if hasattr(self.profile, "get_game_mods_for_instance")
+            else []
+        )
         steam_mounts = build_shared_steam_mounts(
             self.home_path,
             orig_home,
             sandbox_steam_path,
             host_steam_path,
+            player_game_mods=player_game_mods,
         )
         cmd.extend(steam_mounts.bwrap_args)
 

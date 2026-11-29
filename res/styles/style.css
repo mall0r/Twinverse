@@ -1006,41 +1006,60 @@
 .inspector-env-expander title:active {
     opacity: 0.72;
 }
-.inspector-env-row {
+.inspector-env-row,
+.inspector-mod-row {
     padding: 10px;
     background: @studio_surface;
     border: 1px solid @studio_border;
     border-radius: 10px;
 }
-.light .inspector-env-row {
+.light .inspector-env-row,
+.light .inspector-mod-row {
     background: @studio_control_light;
     border-color: @studio_border_light;
+}
+.inspector-mod-row.is-disabled {
+    opacity: 0.72;
+}
+.inspector-mod-title {
+    font-size: 12px;
+    font-weight: 700;
+}
+.inspector-mod-files {
+    font-family: monospace;
+    font-size: 10.5px;
+    opacity: 0.78;
 }
 .inspector-env-key,
 .inspector-env-value {
     font-family: monospace;
 }
-.inspector-env-add {
+.inspector-env-add,
+.inspector-mod-action {
     background: @studio_control;
     border-color: @studio_border;
     color: @studio_fg;
     border-radius: 8px;
     font-size: 11px;
 }
-.inspector-env-add:not(:disabled):active {
+.inspector-env-add:not(:disabled):active,
+.inspector-mod-action:not(:disabled):active {
     background: @studio_border;
     transform: scale(0.97);
 }
-.light .inspector-env-add {
+.light .inspector-env-add,
+.light .inspector-mod-action {
     background: @studio_surface_light;
     border-color: @studio_control_border_light;
     color: @studio_fg_light;
 }
-.light .inspector-env-add:hover {
+.light .inspector-env-add:hover,
+.light .inspector-mod-action:hover {
     background: #e8e8e8;
     border-color: #6b6b6b;
 }
-.light .inspector-env-add:not(:disabled):active {
+.light .inspector-env-add:not(:disabled):active,
+.light .inspector-mod-action:not(:disabled):active {
     background: #dadada;
 }
 .inspector-env-remove,

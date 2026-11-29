@@ -26,6 +26,51 @@ DEFAULT_PLAYER_NAME = "Player"
 _DEFAULT_PLAYER_NAMES = frozenset({DEFAULT_PLAYER_NAME, *(cat["player.default_name"] for cat in TRANSLATIONS.values())})
 
 
+class GameModConfig(BaseModel):
+    """Per-player mod overlay configuration for one installed Steam game."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    install_dir: str = Field(alias="INSTALL_DIR")
+    name: Optional[str] = Field(default=None, alias="NAME")
+    library_namespace: str = Field(default="common", alias="LIBRARY_NAMESPACE")
+    enabled: bool = Field(default=True, alias="ENABLED")
+
+    @field_validator("install_dir", mode="before")
+    @classmethod
+    def validate_install_dir(cls, value):
+        """Ensure the game install folder name is a single safe path segment."""
+        cleaned = str(value).strip() if value is not None else ""
+        if not cleaned or cleaned in (".", "..") or any(sep in cleaned for sep in ("/", "\\", "\x00")):
+            raise ValueError("Game install directory must be a single non-empty folder name.")
+        return cleaned
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def normalize_game_name(cls, value):
+        """Trim optional display name and omit empty values."""
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @field_validator("library_namespace", mode="before")
+    @classmethod
+    def validate_library_namespace(cls, value):
+        """Ensure the Steam library namespace is a single safe path segment."""
+        cleaned = str(value).strip() if value is not None else ""
+        if not cleaned:
+            return "common"
+        if cleaned in (".", "..") or any(sep in cleaned for sep in ("/", "\\", "\x00")):
+            raise ValueError("Library namespace must be a single safe identifier.")
+        return cleaned
+
+    @property
+    def display_name(self) -> str:
+        """Return the human-readable game title or its Steam install folder name."""
+        return self.name or self.install_dir
+
+
 class PlayerInstanceConfig(BaseModel):
     """Defines the specific configuration for a single player's game instance."""
 
@@ -39,6 +84,7 @@ class PlayerInstanceConfig(BaseModel):
     audio_device_name: Optional[str] = Field(default=None, alias="AUDIO_DEVICE_NAME")
     env: Optional[Dict[str, str]] = Field(default=None, alias="ENV")
     guest_ip: Optional[str] = Field(default=None, alias="GUEST_IP")
+    game_mods: Optional[List[GameModConfig]] = Field(default=None, alias="GAME_MODS")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -53,7 +99,7 @@ class PlayerInstanceConfig(BaseModel):
 
     @model_validator(mode="after")
     def normalize_physical_device(self):
-        """Trim saved controller and audio metadata and drop stale names when unassigned."""
+        """Trim saved controller/audio metadata and deduplicate per-game mod entries."""
         if self.physical_device_id is not None:
             self.physical_device_id = self.physical_device_id.strip() or None
         if self.physical_device_id is None:
@@ -66,6 +112,15 @@ class PlayerInstanceConfig(BaseModel):
             self.audio_device_name = None
         elif self.audio_device_name is not None:
             self.audio_device_name = self.audio_device_name.strip() or None
+        if self.game_mods is not None:
+            seen: set[tuple[str, str]] = set()
+            deduped: List[GameModConfig] = []
+            for mod in self.game_mods:
+                key = (mod.library_namespace, mod.install_dir)
+                if key not in seen:
+                    seen.add(key)
+                    deduped.append(mod)
+            self.game_mods = deduped or None
         return self
 
     @property
@@ -254,3 +309,9 @@ class Profile(BaseModel):
             base_env.update(player_env)
         base_env = {str(k): str(v) for k, v in base_env.items()}
         return base_env
+
+    def get_game_mods_for_instance(self, instance_idx: int) -> List[GameModConfig]:
+        """Return configured per-game mod overlays for a given zero-based instance index."""
+        if 0 <= instance_idx < len(self.player_configs):
+            return list(self.player_configs[instance_idx].game_mods or ())
+        return []
