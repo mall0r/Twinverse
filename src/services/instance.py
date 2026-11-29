@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -39,6 +40,150 @@ from .steam_probe import ClientUpdate, SteamClientProbe
 
 logger = logging.getLogger(__name__)
 
+# Pure-bash host-side helper used in Flatpak mode to locate the outermost
+# bubblewrap child PID for a running instance process group. Prefers a direct
+# child of a host-mount-namespace parent (the outer bwrap -> app boundary) so
+# nested steam-runtime/pressure-vessel sandboxes are never picked instead.
+_FIND_SANDBOX_PID_SCRIPT = r"""
+pgid=$1
+case "$pgid" in ''|*[!0-9]*) exit 2 ;; esac
+[ "$pgid" -gt 1 ] || exit 2
+host_mnt=$(readlink /proc/self/ns/mnt 2>/dev/null || true)
+host_user=$(readlink /proc/self/ns/user 2>/dev/null || true)
+[ -n "$host_mnt" ] || exit 2
+
+find_once() {
+    local -A ppid_of=() state_of=() children_of=() visited=()
+    local -a queue=() direct=() fallback=()
+    local stat_file stat rest ppid pgrp state pid child cur mnt pmnt usr
+    local self_pid=$$ self_ppid=$PPID
+
+    for stat_file in /proc/[0-9]*/stat; do
+        [ -r "$stat_file" ] || continue
+        IFS= read -r stat < "$stat_file" || continue
+        pid=${stat_file#/proc/}
+        pid=${pid%/stat}
+        [ "$pid" -gt 1 ] || continue
+        [ "$pid" -eq "$self_pid" ] && continue
+        [ "$pid" -eq "$self_ppid" ] && continue
+        rest=${stat##*) }
+        read -r state ppid pgrp _ <<< "$rest" || continue
+        ppid_of[$pid]=$ppid
+        state_of[$pid]=$state
+        children_of[$ppid]="${children_of[$ppid]:+${children_of[$ppid]} }$pid"
+        if [ "$pgrp" = "$pgid" ] && [ -z "${visited[$pid]:-}" ]; then
+            visited[$pid]=1
+            queue+=("$pid")
+        fi
+    done
+
+    local idx=0
+    while [ "$idx" -lt "${#queue[@]}" ]; do
+        cur=${queue[$idx]}
+        idx=$((idx + 1))
+        if [ "${state_of[$cur]:-Z}" != "Z" ]; then
+            mnt=$(readlink "/proc/$cur/ns/mnt" 2>/dev/null || true)
+            if [ -n "$mnt" ] && [ "$mnt" != "$host_mnt" ]; then
+                pmnt=$(readlink "/proc/${ppid_of[$cur]:-0}/ns/mnt" 2>/dev/null || true)
+                if [ -n "$pmnt" ] && [ "$pmnt" = "$host_mnt" ]; then
+                    direct+=("$cur")
+                else
+                    fallback+=("$cur")
+                fi
+            fi
+        fi
+        for child in ${children_of[$cur]:-}; do
+            if [ -z "${visited[$child]:-}" ]; then
+                visited[$child]=1
+                queue+=("$child")
+            fi
+        done
+    done
+
+    local -a candidates=()
+    if [ "${#direct[@]}" -gt 0 ]; then
+        candidates=("${direct[@]}")
+    elif [ "${#fallback[@]}" -gt 0 ]; then
+        candidates=("${fallback[@]}")
+    else
+        return 1
+    fi
+
+    for cur in "${candidates[@]}"; do
+        usr=$(readlink "/proc/$cur/ns/user" 2>/dev/null || true)
+        if [ "$EUID" -eq 0 ] || { [ -n "$usr" ] && [ "$usr" != "$host_user" ]; }; then
+            printf '%s\n' "$cur"
+            return 0
+        fi
+    done
+    return 3
+}
+
+for ((attempt = 0; attempt < 15; attempt++)); do
+    find_once
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        exit 0
+    elif [ "$rc" -eq 3 ]; then
+        exit 3
+    fi
+    sleep 0.1
+done
+exit 1
+"""
+
+# Executed inside the host terminal emulator to attach an interactive shell
+# directly into the namespaces and environment of an already-running bwrap
+# instance without creating a second sandbox, OverlayFS mount, or input bridge.
+_NSENTER_ATTACH_SCRIPT = r"""
+target_pid=$1
+sandbox_home=$2
+if [ ! -d "/proc/$target_pid/ns" ]; then
+    echo "Twinverse: instance process $target_pid is no longer running." >&2
+    exit 1
+fi
+ns_flags=(--target "$target_pid" --preserve-credentials)
+for ns_pair in user:user mnt:mount ipc:ipc net:net; do
+    ns_file=${ns_pair%%:*}
+    ns_opt=${ns_pair#*:}
+    self_ns=$(readlink "/proc/self/ns/$ns_file" 2>/dev/null || true)
+    tgt_ns=$(readlink "/proc/$target_pid/ns/$ns_file" 2>/dev/null || true)
+    if [ -n "$tgt_ns" ] && [ "$tgt_ns" != "$self_ns" ]; then
+        ns_flags+=("--$ns_opt")
+    fi
+done
+imported_home=""
+if [ -r "/proc/$target_pid/environ" ]; then
+    while IFS= read -r -d '' entry; do
+        [[ "$entry" == *=* ]] || continue
+        key=${entry%%=*}
+        val=${entry#*=}
+        case "$key" in
+            ""|*[!A-Za-z0-9_]*|[0-9]*) continue ;;
+            BASH_ENV|LD_PRELOAD|PYTHONHOME|PYTHONPATH) continue ;;
+            BASHOPTS|SHELLOPTS|UID|EUID|PPID|GROUPS) continue ;;
+            TERM|COLORTERM|TERMINFO|TERMINFO_DIRS|LINES|COLUMNS|SHLVL|PWD|OLDPWD|_|PS1|PROMPT_COMMAND|LS_COLORS)
+                continue
+                ;;
+            WINDOWID|DISPLAY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS) continue ;;
+            KONSOLE_*|KITTY_*|VTE_*|ALACRITTY_*|FOOT_*|XTERM_*|TMUX|TMUX_*) continue ;;
+            HOME)
+                imported_home=$val
+                export "HOME=$val" 2>/dev/null || true
+                ;;
+            *)
+                export "$key=$val" 2>/dev/null || true
+                ;;
+        esac
+    done < "/proc/$target_pid/environ"
+fi
+if [ -z "$imported_home" ] && [ -n "$sandbox_home" ]; then
+    export "HOME=$sandbox_home"
+fi
+unset BASH_ENV LD_PRELOAD
+exec nsenter "${ns_flags[@]}" -- bash -c 'cd "$HOME" 2>/dev/null || true; exec bash -i' twinverse-shell
+"""
+
 
 def _instance_log_limit() -> int:
     """Return the configured size cap for one instance log."""
@@ -52,6 +197,8 @@ class InstanceService:
     """Tracks the process, PGID and Popen of every managed instance."""
 
     _GRACEFUL_TERMINATION_TIMEOUT = 10.0
+    _ATTACH_PID_TIMEOUT = 1.5
+    _ATTACH_PID_POLL_INTERVAL = 0.1
 
     def __init__(self, kde_manager: Optional[KdeManager] = None):
         """Initialize the instance service."""
@@ -685,8 +832,262 @@ class InstanceService:
 
         return active_profile
 
+    def _running_instance_pgid(self, instance_num: int) -> Optional[int]:
+        """Return the process group ID of ``instance_num`` if it is currently running."""
+        processes = getattr(self, "processes", None) or {}
+        pgids = getattr(self, "pgids", None) or {}
+        process = processes.get(instance_num)
+        pgid = pgids.get(instance_num)
+        if process is not None and process.poll() is None and pgid and pgid > 1:
+            return pgid
+
+        registry = getattr(self, "_registry", None)
+        probe = getattr(self, "_probe", None)
+        if registry is not None and probe is not None:
+            for record in registry.load():
+                if record.instance == instance_num and record.pgid > 1 and probe.alive(record):
+                    return record.pgid
+        return None
+
+    @staticmethod
+    def _ensure_host_nsenter() -> None:
+        """Verify ``nsenter`` is available on the host to attach into a running sandbox."""
+        if Utils.is_flatpak():
+            result = Utils.flatpak_spawn_host(
+                ["sh", "-c", "command -v nsenter >/dev/null 2>&1"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            available = result.returncode == 0
+        else:
+            available = shutil.which("nsenter") is not None
+        if not available:
+            raise DependencyError(
+                "nsenter is required to open a terminal inside a running instance (install util-linux)."
+            )
+
+    @classmethod
+    def _find_native_sandbox_pid(
+        cls,
+        pgid: int,
+        proc_root: Path = Path("/proc"),
+        euid: Optional[int] = None,
+    ) -> tuple[Optional[int], bool]:
+        """Locate the outermost bubblewrap child PID for ``pgid`` on the local ``/proc``.
+
+        Returns ``(pid, missing_userns)`` where ``missing_userns`` is True when a
+        sandboxed process exists in a separate mount namespace but still shares the
+        host user namespace under an unprivileged user (e.g. setuid ``bwrap``).
+        """
+        if pgid <= 1:
+            return None, False
+
+        is_real_proc = proc_root == Path("/proc")
+        self_pid = os.getpid()
+        self_ppid = os.getppid()
+        self_pgid = os.getpgrp()
+        if is_real_proc and pgid == self_pgid:
+            return None, False
+
+        try:
+            host_mnt = os.readlink(proc_root / "self" / "ns" / "mnt")
+            host_user = os.readlink(proc_root / "self" / "ns" / "user")
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return None, False
+
+        procs: dict[int, tuple[int, int, str]] = {}
+        children: dict[int, list[int]] = {}
+        seed_pids: list[int] = []
+
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            parsed = cls._read_proc_info(entry.name, proc_root=proc_root)
+            if parsed is None:
+                continue
+            pid, ppid, pgrp, state, _ = parsed
+            if pid <= 1:
+                continue
+            if is_real_proc and (pid == self_pid or pid == self_ppid or pgrp == self_pgid):
+                continue
+            procs[pid] = (ppid, pgrp, state)
+            children.setdefault(ppid, []).append(pid)
+            if pgrp == pgid:
+                seed_pids.append(pid)
+
+        for child_list in children.values():
+            child_list.sort()
+
+        visited: set[int] = set(seed_pids)
+        queue: deque[int] = deque(sorted(seed_pids))
+        direct_candidates: list[int] = []
+        fallback_candidates: list[int] = []
+
+        while queue:
+            current = queue.popleft()
+            ppid, _, state = procs[current]
+            if state != "Z":
+                try:
+                    cur_mnt = os.readlink(proc_root / str(current) / "ns" / "mnt")
+                except OSError:
+                    cur_mnt = ""
+                if cur_mnt and cur_mnt != host_mnt:
+                    try:
+                        parent_mnt = os.readlink(proc_root / str(ppid) / "ns" / "mnt")
+                    except OSError:
+                        parent_mnt = ""
+                    if parent_mnt == host_mnt:
+                        direct_candidates.append(current)
+                    else:
+                        fallback_candidates.append(current)
+
+            for child in children.get(current, ()):
+                if child not in visited:
+                    visited.add(child)
+                    queue.append(child)
+
+        candidates = direct_candidates or fallback_candidates
+        if not candidates:
+            return None, False
+
+        effective_uid = os.geteuid() if euid is None else euid
+        for candidate in candidates:
+            try:
+                cur_user = os.readlink(proc_root / str(candidate) / "ns" / "user")
+            except OSError:
+                cur_user = ""
+            if effective_uid == 0 or (cur_user and cur_user != host_user):
+                return candidate, False
+
+        return None, True
+
+    def _find_running_sandbox_pid(self, instance_num: int, pgid: int) -> int:
+        """Return the host PID inside the running outer bwrap sandbox for ``instance_num``."""
+        if Utils.is_flatpak():
+            result = Utils.flatpak_spawn_host(
+                ["bash", "-c", _FIND_SANDBOX_PID_SCRIPT, "twinverse-find-sandbox", str(pgid)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                pid_str = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+                if pid_str.isdigit():
+                    return int(pid_str)
+            if result.returncode == 3:
+                raise TwinverseError(
+                    f"Cannot attach a terminal to running instance {instance_num + 1}: "
+                    "its sandbox does not use a user namespace."
+                )
+            raise TwinverseError(f"Could not locate the running sandbox for instance {instance_num + 1}.")
+
+        deadline = time.monotonic() + self._ATTACH_PID_TIMEOUT
+        while True:
+            pid, missing_userns = self._find_native_sandbox_pid(pgid)
+            if pid is not None:
+                return pid
+            if missing_userns:
+                raise TwinverseError(
+                    f"Cannot attach a terminal to running instance {instance_num + 1}: "
+                    "its sandbox does not use a user namespace."
+                )
+            if time.monotonic() >= deadline or self._running_instance_pgid(instance_num) is None:
+                break
+            time.sleep(self._ATTACH_PID_POLL_INTERVAL)
+
+        raise TwinverseError(f"Could not locate the running sandbox for instance {instance_num + 1}.")
+
+    @staticmethod
+    def _build_attach_terminal_command(
+        terminal: str,
+        terminal_args: list[str],
+        target_pid: int,
+        sandbox_home: Path,
+    ) -> list[str]:
+        """Build the host terminal command that enters ``target_pid`` via ``nsenter``."""
+        return [
+            terminal,
+            *terminal_args,
+            "bash",
+            "-c",
+            _NSENTER_ATTACH_SCRIPT,
+            "twinverse-terminal",
+            str(target_pid),
+            str(sandbox_home),
+        ]
+
+    def _open_attached_terminal(
+        self,
+        instance_num: int,
+        running_pgid: int,
+        terminal: str,
+        terminal_args: list[str],
+    ) -> None:
+        """Open a host terminal attached into the already-running instance's namespaces."""
+        self._ensure_host_nsenter()
+        target_pid = self._find_running_sandbox_pid(instance_num, running_pgid)
+        command = self._build_attach_terminal_command(terminal, terminal_args, target_pid, Path.home())
+
+        host_env = os.environ.copy()
+        host_env.pop("PYTHONHOME", None)
+        host_env.pop("PYTHONPATH", None)
+
+        with log_context(instance=instance_num + 1, phase="terminal"):
+            logger.info(
+                "Attaching a terminal to running instance %s (PGID %s, target PID %s) via %s",
+                instance_num + 1,
+                running_pgid,
+                target_pid,
+                terminal,
+            )
+            try:
+                if Utils.is_flatpak():
+                    process = Utils.flatpak_spawn_host(
+                        command,
+                        async_=True,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=host_env,
+                        cwd=Path.home(),
+                        start_new_session=True,
+                    )
+                else:
+                    process = subprocess.Popen(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=host_env,
+                        cwd=Path.home(),
+                        start_new_session=True,
+                    )
+            except FileNotFoundError as error:
+                logger.exception("Instance %s: terminal command not found", instance_num + 1)
+                raise DependencyError(f"Command not found: {error}") from error
+            except PermissionError as error:
+                logger.exception("Instance %s: permission denied opening attached terminal", instance_num + 1)
+                raise TwinverseError(
+                    f"Permission denied when opening terminal for instance {instance_num + 1}: {error}"
+                ) from error
+            except OSError as error:
+                logger.exception("Instance %s: OS error opening attached terminal", instance_num + 1)
+                raise TwinverseError(
+                    f"OS error when opening terminal for instance {instance_num + 1}: {error}"
+                ) from error
+
+            time.sleep(0.1)
+            returncode = process.poll()
+            if isinstance(returncode, int) and returncode != 0:
+                raise TwinverseError(
+                    f"Terminal '{terminal}' exited immediately with status {returncode} "
+                    f"while attaching to instance {instance_num + 1}."
+                )
+
     def open_terminal(self, profile: Profile, instance_num: int) -> None:
-        """Use the individual Start flow, replacing only Steam with a terminal."""
+        """Open a terminal inside the running instance, or launch one in an isolated sandbox."""
         # Detect on the host as Flatpak's PATH does not contain desktop terminals.
         terminals = {
             "konsole": ["--separate", "-e"],
@@ -712,6 +1113,11 @@ class InstanceService:
         terminal_args = terminals.get(Path(terminal).name)
         if terminal_args is None:
             raise DependencyError(f"Terminal '{terminal}' is not supported by Twinverse.")
+
+        running_pgid = self._running_instance_pgid(instance_num)
+        if running_pgid is not None:
+            self._open_attached_terminal(instance_num, running_pgid, terminal, terminal_args)
+            return
 
         active_profile = self._prepare_launch_profile(profile, use_gamescope_override=False)
         command, instance_env = self._prepare_instance_launch(
@@ -752,10 +1158,10 @@ class InstanceService:
                 )
 
     @staticmethod
-    def _read_proc_info(pid_str: str) -> Optional[tuple[int, int, int, str, int]]:
-        """Return ``(pid, ppid, pgrp, state, starttime)`` from ``/proc/<pid>/stat``, or None."""
+    def _read_proc_info(pid_str: str, proc_root: Path = Path("/proc")) -> Optional[tuple[int, int, int, str, int]]:
+        """Return ``(pid, ppid, pgrp, state, starttime)`` from ``<proc_root>/<pid>/stat``, or None."""
         try:
-            stat = Path(f"/proc/{pid_str}/stat").read_text()
+            stat = (proc_root / pid_str / "stat").read_text()
         except OSError:
             return None
         open_paren = stat.find("(")
