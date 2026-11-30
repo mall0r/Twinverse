@@ -30,6 +30,11 @@ class LayoutSettingsPage(Gtk.Box):
         "instance-launch-requested": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
         "devices-refresh-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "mods-refresh-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "mod-launcher-run-requested": (
+            GObject.SignalFlags.RUN_FIRST,
+            None,
+            (int, GObject.TYPE_PYOBJECT, GObject.TYPE_PYOBJECT),
+        ),
         "toast-requested": (GObject.SignalFlags.RUN_FIRST, None, (str, str)),
         "summary-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
@@ -459,6 +464,10 @@ class LayoutSettingsPage(Gtk.Box):
         player.connect("launch-clicked", lambda _w, number: self.emit("instance-launch-requested", number))
         player.connect("refresh-devices-requested", lambda *_: self.emit("devices-refresh-requested"))
         player.connect("mods-refresh-requested", lambda *_: self.emit("mods-refresh-requested"))
+        player.connect(
+            "mod-launcher-run-requested",
+            lambda _w, number, game, launcher: self.emit("mod-launcher-run-requested", number, game, launcher),
+        )
         player.connect("toast-requested", lambda _w, message, level: self.emit("toast-requested", message, level))
         player.connect("status-changed", lambda *_: self._sync_roster())
 

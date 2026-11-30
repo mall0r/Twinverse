@@ -13,7 +13,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from src.core import Config
 from src.core.i18n import TRANSLATIONS, ngettext, t
@@ -23,7 +23,12 @@ from src.gui.widgets.env_variable_row import EnvVariableRow
 from src.gui.widgets.game_mod_row import GameModRow
 from src.gui.widgets.marquee_label import MarqueeLabel
 from src.gui.widgets.spinner import StudioSpinner
-from src.models import DEFAULT_PLAYER_NAME, GameModConfig, PlayerInstanceConfig
+from src.models import (
+    DEFAULT_PLAYER_NAME,
+    GameModConfig,
+    ModLauncherConfig,
+    PlayerInstanceConfig,
+)
 from src.services.game_mods import (
     InstalledSteamGame,
     ensure_game_mod_dir,
@@ -31,6 +36,7 @@ from src.services.game_mods import (
     import_paths_to_mod_dir,
     list_game_mod_files,
     open_directory_in_file_manager,
+    register_mod_launcher,
     remove_game_mod_dir,
 )
 
@@ -156,6 +162,11 @@ class PlayerRow(Gtk.Box):
         "launch-clicked": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
         "refresh-devices-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "mods-refresh-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "mod-launcher-run-requested": (
+            GObject.SignalFlags.RUN_FIRST,
+            None,
+            (int, GObject.TYPE_PYOBJECT, GObject.TYPE_PYOBJECT),
+        ),
         "toast-requested": (GObject.SignalFlags.RUN_FIRST, None, (str, str)),
     }
 
@@ -1098,6 +1109,9 @@ class PlayerRow(Gtk.Box):
         mod_row.connect("add-files-requested", self._on_mod_add_files_requested)
         mod_row.connect("add-folder-requested", self._on_mod_add_folder_requested)
         mod_row.connect("remove-requested", self._on_mod_remove_requested)
+        mod_row.connect("add-launcher-requested", self._on_mod_add_launcher_requested)
+        mod_row.connect("launcher-run-requested", self._on_mod_launcher_run_requested)
+        mod_row.set_launchers_runnable(self._state == INSTANCE_RUNNING)
         self._mods_box.append(mod_row)
         self._mod_rows.append(mod_row)
         return mod_row
@@ -1162,6 +1176,49 @@ class PlayerRow(Gtk.Box):
         path_str = folder.get_path() if folder is not None else None
         if path_str:
             self._import_mod_sources(mod_row, [Path(path_str)])
+
+    def _has_current_mod_row(self, mod_row: GameModRow) -> bool:
+        return mod_row in self._mod_rows and (
+            self._parent_page is None or self._parent_page.get_player_row(self._player_num) is self
+        )
+
+    def _on_mod_add_launcher_requested(self, mod_row: GameModRow):
+        if not self._has_current_mod_row(mod_row):
+            return
+        game = mod_row.get_config()
+        dialog = Gtk.FileDialog(title=t("mods.launcher_select_title", game=game.display_name), modal=True)
+        mod_dir = self._mod_dir_for_row(mod_row)
+        if mod_dir.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(mod_dir)))
+        root = self.get_root()
+        parent = root if isinstance(root, Gtk.Window) else None
+        dialog.open(parent, None, self._on_mod_launcher_selected, mod_row)
+
+    def _on_mod_launcher_selected(self, dialog, result, mod_row: GameModRow):
+        if not self._has_current_mod_row(mod_row):
+            return
+        try:
+            selected = dialog.open_finish(result)
+            if selected is None:
+                return
+            path = selected.get_path()
+            if path is None:
+                raise ValueError(t("mods.launcher_local_only"))
+            launcher = register_mod_launcher(self._player_num, mod_row.get_config(), Path(path))
+        except (GLib.Error, OSError, ValueError) as err:
+            if isinstance(err, GLib.Error) and (
+                err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED)
+                or err.matches(Gtk.DialogError.quark(), Gtk.DialogError.CANCELLED)
+            ):
+                return
+            logger.warning("Failed to add mod launcher: %s", err)
+            self.emit("toast-requested", t("mods.launcher_add_error", error=str(err)), ERROR)
+            return
+        mod_row.add_launcher(launcher)
+
+    def _on_mod_launcher_run_requested(self, mod_row: GameModRow, game: GameModConfig, launcher: ModLauncherConfig):
+        if self._state == INSTANCE_RUNNING and self._has_current_mod_row(mod_row):
+            self.emit("mod-launcher-run-requested", self._player_num, game, launcher)
 
     def _import_mod_sources(self, mod_row: GameModRow, sources: Sequence[Path]) -> None:
         cfg = mod_row.get_config()
@@ -1435,6 +1492,8 @@ class PlayerRow(Gtk.Box):
         changed = self._state != state
         self._state = state
         self._is_running = state == INSTANCE_RUNNING
+        for mod_row in self._mod_rows:
+            mod_row.set_launchers_runnable(self._is_running)
         self._update_button_state()
         self._update_status_icon()
         if changed:

@@ -198,6 +198,15 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
             "This will remove {game} from this player's mods and permanently delete its {count} staged file(s)."
         ),
         "mods.confirm_remove_button": "Remove Mods",
+        "mods.launcher_add": "Add Executable",
+        "mods.launcher_help": "Run extra executables while this player’s instance is running, even with the overlay off.",
+        "mods.launcher_select_title": "Select an executable for {game}",
+        "mods.launcher_add_error": "Could not add executable: {error}",
+        "mods.launcher_local_only": "Choose a local file.",
+        "mods.launcher_run": "Run {launcher}",
+        "mods.launcher_stopped": "Available only while this player’s instance is running.",
+        "mods.launcher_remove": "Remove {launcher} from the list",
+        "mods.launcher_run_error": "Could not run {launcher}: {error}",
         "player.env_section": "Environment variables",
         "player.env_help": "Override variables for this player. Values are kept exactly as entered.",
         "player.env_add": "Add Variable",
@@ -485,6 +494,17 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
             "seus {count} arquivo(s) configurados."
         ),
         "mods.confirm_remove_button": "Remover Mods",
+        "mods.launcher_add": "Adicionar Executável",
+        "mods.launcher_help": (
+            "Execute programas extras enquanto a instância do jogador estiver aberta, mesmo com a sobreposição desativada."
+        ),
+        "mods.launcher_select_title": "Selecionar um executável para {game}",
+        "mods.launcher_add_error": "Não foi possível adicionar o executável: {error}",
+        "mods.launcher_local_only": "Escolha um arquivo local.",
+        "mods.launcher_run": "Executar {launcher}",
+        "mods.launcher_stopped": "Disponível apenas com a instância deste jogador em execução.",
+        "mods.launcher_remove": "Remover {launcher} da lista",
+        "mods.launcher_run_error": "Não foi possível executar {launcher}: {error}",
         "player.env_section": "Variáveis de ambiente",
         "player.env_help": "Sobrescreve variáveis para este jogador. Os valores são mantidos exatamente como digitados.",
         "player.env_add": "Adicionar Variável",

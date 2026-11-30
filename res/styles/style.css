@@ -1018,7 +1018,8 @@
     background: @studio_control_light;
     border-color: @studio_border_light;
 }
-.inspector-mod-row.is-disabled {
+.inspector-mod-row.is-disabled .inspector-mod-title,
+.inspector-mod-row.is-disabled .inspector-mod-summary {
     opacity: 0.72;
 }
 .inspector-mod-title {

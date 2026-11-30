@@ -12,7 +12,7 @@ import pytest
 
 from src.core import Config, Utils
 from src.core.exceptions import DependencyError, TwinverseError
-from src.models import PlayerInstanceConfig, Profile
+from src.models import GameModConfig, ModLauncherConfig, PlayerInstanceConfig, Profile
 from src.services.instance import (
     _FIND_SANDBOX_PID_SCRIPT,
     _NSENTER_ATTACH_SCRIPT,
@@ -369,8 +369,8 @@ def test_find_native_sandbox_pid_steps_past_unshare_pid_bwrap_reaper(tmp_path):
     assert "pid:pid" in _NSENTER_ATTACH_SCRIPT
 
 
-def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(tmp_path):
-    """Integration test: attach two shells into a live bwrap+OverlayFS sandbox via nsenter without EBUSY."""
+def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(monkeypatch, tmp_path):
+    """Attach two shells and a mod helper to the same running bwrap+OverlayFS sandbox."""
     if not (shutil.which("bwrap") and shutil.which("nsenter")):
         pytest.skip("bwrap and nsenter are required for live sandbox attach integration test")
 
@@ -502,7 +502,30 @@ def test_real_bwrap_overlayfs_attach_enters_running_sandbox_without_ebusy(tmp_pa
             assert (upper / f"term_{idx}.txt").read_text(encoding="utf-8") == f"from-term-{idx}\n"
             assert not (lower / f"term_{idx}.txt").exists()
 
-        # Closing both attached terminals must leave the running instance alive.
+        # A native mod helper can join the same namespace without a terminal.
+        tools = inst_home / "Mod Tools"
+        tools.mkdir()
+        helper = tools / "launcher; tool.sh"
+        helper.write_text(
+            "#!/bin/sh\ncat /tmp/from_instance > started\n"
+            'printf "%s\\n" "$TEST_SPECIAL" > "$HOME/shared/helper.txt"\n',
+            encoding="utf-8",
+        )
+        helper.chmod(0o700)
+        monkeypatch.setattr(Path, "home", lambda: host_home)
+        monkeypatch.setattr(Config, "get_steam_home_path", lambda _: inst_home)
+        monkeypatch.setattr(Utils, "is_flatpak", lambda: False)
+        service = InstanceService.__new__(InstanceService)
+        service.processes = {0: instance_proc}
+        service.pgids = {0: instance_proc.pid}
+        service.run_mod_launcher(
+            0, GameModConfig(install_dir="Game"), ModLauncherConfig(path=helper.relative_to(inst_home).as_posix())
+        )
+        assert (tools / "started").read_text() == "live-tmp-ok\n"
+        assert (upper / "helper.txt").read_text() == f"{special_value}\n"
+        assert not (host_home / "Mod Tools").exists()
+
+        # Closing attached programs must leave the running instance alive.
         assert instance_proc.poll() is None
     finally:
         instance_proc.terminate()

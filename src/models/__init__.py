@@ -4,6 +4,7 @@ from .instance import SteamInstance
 from .profile import (
     DEFAULT_PLAYER_NAME,
     GameModConfig,
+    ModLauncherConfig,
     MonitorLayoutConfig,
     PlayerInstanceConfig,
     Profile,
@@ -13,6 +14,7 @@ from .profile import (
 __all__ = [
     "DEFAULT_PLAYER_NAME",
     "GameModConfig",
+    "ModLauncherConfig",
     "MonitorLayoutConfig",
     "SteamInstance",
     "PlayerInstanceConfig",

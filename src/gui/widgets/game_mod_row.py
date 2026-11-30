@@ -1,7 +1,8 @@
-"""Compact per-game mod overlay card for the player setup inspector."""
+"""Compact per-game mod overlay and launcher card for the player setup inspector."""
 
 # flake8: noqa: E402
 
+from pathlib import PurePosixPath
 from typing import Sequence
 
 import gi
@@ -12,13 +13,48 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GObject, Gtk, Pango
 
 from src.core.i18n import ngettext, t
-from src.models import GameModConfig
+from src.models import GameModConfig, ModLauncherConfig
 
 _MAX_PREVIEW_FILES = 4
 
 
+class _LauncherRow(Gtk.Box):
+    """A compact filename with icon actions so long names don't widen the inspector."""
+
+    def __init__(self, launcher: ModLauncherConfig):
+        """Build one entry in the game's list of executables."""
+        super().__init__(spacing=6)
+        self._name = PurePosixPath(launcher.path).name
+        label = Gtk.Label(
+            label=self._name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, max_width_chars=24
+        )
+        label.set_tooltip_text(launcher.path)
+        label.add_css_class("inspector-mod-files")
+        self.append(label)
+
+        self.run_button = Gtk.Button(icon_name="twinverse-play-symbolic", valign=Gtk.Align.CENTER)
+        self.run_button.add_css_class("inspector-mod-action")
+        self.append(self.run_button)
+
+        self.remove_button = Gtk.Button(icon_name="twinverse-close-symbolic", valign=Gtk.Align.CENTER)
+        self.remove_button.add_css_class("flat")
+        self.remove_button.add_css_class("inspector-env-remove")
+        self.append(self.remove_button)
+
+    def sync_actions(self, runnable: bool) -> None:
+        """Update launch availability and localized action labels."""
+        run_label = t("mods.launcher_run", launcher=self._name)
+        self.run_button.set_sensitive(runnable)
+        self.run_button.set_tooltip_text(run_label if runnable else t("mods.launcher_stopped"))
+        self.run_button.update_property([Gtk.AccessibleProperty.LABEL], [run_label])
+
+        remove_label = t("mods.launcher_remove", launcher=self._name)
+        self.remove_button.set_tooltip_text(remove_label)
+        self.remove_button.update_property([Gtk.AccessibleProperty.LABEL], [remove_label])
+
+
 class GameModRow(Gtk.Box):
-    """Display and manage one game's per-player mod layer inside the narrow inspector."""
+    """Manage one game's per-player mod layer and extra executables in the narrow inspector."""
 
     __gsignals__ = {
         "changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
@@ -26,10 +62,12 @@ class GameModRow(Gtk.Box):
         "add-files-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "add-folder-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "remove-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "add-launcher-requested": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "launcher-run-requested": (GObject.SignalFlags.RUN_FIRST, None, (GObject.TYPE_PYOBJECT, GObject.TYPE_PYOBJECT)),
     }
 
     def __init__(self, config: GameModConfig, files: Sequence[str] = (), **kwargs):
-        """Build a compact card with enable switch, file summary, and folder/import actions."""
+        """Build the overlay controls and the independent executable list."""
         super().__init__(**kwargs)
         self.set_orientation(Gtk.Orientation.VERTICAL)
         self.set_spacing(8)
@@ -38,6 +76,8 @@ class GameModRow(Gtk.Box):
         self._config = config.model_copy(deep=True)
         self._files: list[str] = list(files)
         self._updating = False
+        self._launchers_runnable = False
+        self._launcher_rows: list[_LauncherRow] = []
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.title_label = Gtk.Label(
@@ -97,7 +137,57 @@ class GameModRow(Gtk.Box):
         actions.append(self.add_folder_button)
         self.append(actions)
 
+        self.append(Gtk.Separator())
+        self._launchers_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.launcher_add_button = Gtk.Button(halign=Gtk.Align.START)
+        self.launcher_add_button.add_css_class("inspector-mod-action")
+        self.launcher_add_button.connect("clicked", lambda *_args: self.emit("add-launcher-requested"))
+        self._launchers_box.append(self.launcher_add_button)
+        self.append(self._launchers_box)
+        for launcher in self._config.launchers:
+            self._append_launcher_row(launcher)
+
         self._sync_ui()
+
+    def _append_launcher_row(self, launcher: ModLauncherConfig) -> None:
+        row = _LauncherRow(launcher)
+        row.run_button.connect("clicked", self._on_launcher_run_clicked)
+        row.remove_button.connect("clicked", self._on_launcher_remove_clicked)
+        row.sync_actions(self._launchers_runnable)
+        self._launcher_rows.append(row)
+        self._launchers_box.append(row)
+
+    def add_launcher(self, launcher: ModLauncherConfig) -> None:
+        """Add a registered executable reference without modifying its file."""
+        if launcher in self._config.launchers:
+            return
+        launcher = launcher.model_copy(deep=True)
+        self._config.launchers.append(launcher)
+        self._append_launcher_row(launcher)
+        self.emit("changed")
+
+    def set_launchers_runnable(self, runnable: bool) -> None:
+        """Allow manual launches only while the owning player is running."""
+        if runnable != self._launchers_runnable:
+            self._launchers_runnable = runnable
+            for row in self._launcher_rows:
+                row.sync_actions(runnable)
+
+    def _on_launcher_run_clicked(self, button) -> None:
+        row = button.get_parent()
+        if not self._launchers_runnable or row not in self._launcher_rows:
+            return
+        config = self.get_config()
+        self.emit("launcher-run-requested", config, config.launchers[self._launcher_rows.index(row)])
+
+    def _on_launcher_remove_clicked(self, button) -> None:
+        row = button.get_parent()
+        if row not in self._launcher_rows:
+            return
+        self._config.launchers.pop(self._launcher_rows.index(row))
+        self._launcher_rows.remove(row)
+        self._launchers_box.remove(row)
+        self.emit("changed")
 
     def _on_enabled_toggled(self, switch, _pspec):
         if self._updating:
@@ -133,6 +223,9 @@ class GameModRow(Gtk.Box):
         self.add_folder_button.set_tooltip_text(add_folder_tip)
         self.add_folder_button.update_property([Gtk.AccessibleProperty.LABEL], [add_folder_tip])
 
+        self.launcher_add_button.set_label(t("mods.launcher_add"))
+        self.launcher_add_button.set_tooltip_text(t("mods.launcher_help"))
+
         count = len(self._files)
         if count == 0:
             summary = t("mods.files_empty")
@@ -141,10 +234,10 @@ class GameModRow(Gtk.Box):
 
         if self._config.enabled:
             self.remove_css_class("is-disabled")
-            self.summary_label.set_text(summary)
         else:
             self.add_css_class("is-disabled")
-            self.summary_label.set_text(t("mods.disabled_prefix", summary=summary))
+            summary = t("mods.disabled_prefix", summary=summary)
+        self.summary_label.set_text(summary)
 
         if count > 0:
             preview = list(self._files[:_MAX_PREVIEW_FILES])
@@ -175,3 +268,5 @@ class GameModRow(Gtk.Box):
     def retranslate(self) -> None:
         """Refresh all localized labels, tooltips, and file summaries in place."""
         self._sync_ui()
+        for row in self._launcher_rows:
+            row.sync_actions(self._launchers_runnable)

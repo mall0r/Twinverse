@@ -103,6 +103,12 @@ Execute `./run.sh` no diretório do código-fonte extraído. O script compila os
 3. Para cada jogador com o status **Não instalado**, clique em **Instalar Steam**. O Steam abre em modo desktop, sem Gamescope. Entre na conta desse jogador e depois encerre esse cliente Steam. Após a instalação, **Iniciar Jogador** abre apenas esse cliente para ajustes.
 4. Quando todos os jogadores marcados estiverem com o status **Pronto**, clique em **Iniciar Sessão** (`Ctrl+Enter`). O Twinverse minimiza a janela quando os clientes estão em execução. **Parar Jogador** encerra um cliente; **Encerrar Sessão** na janela principal encerra todos.
 
+### Executar um programa de mod
+
+Em **Configuração do jogador → Mods**, adicione o jogo da Steam e clique em **Adicionar Executável** no cartão do jogo. Inicie a instância do jogador e use o botão de executar ao lado do arquivo. O jogo pode ficar fechado. Executáveis Windows usam o Proton, o Steam Linux Runtime e o prefixo configurados para aquele jogo na Steam do jogador. Se o Twinverse não conseguir identificar a versão, selecione um Proton instalado em **Propriedades → Compatibilidade** na Steam do jogador e tente novamente.
+
+Os executáveis que já estão na pasta do jogo ou na pasta pessoal do jogador são usados no local. Arquivos escolhidos de outras pastas são copiados individualmente para a pasta pessoal do jogador. Se o programa precisar de outros arquivos na mesma pasta, importe a pasta inteira pelo botão de pasta dos Mods e selecione o executável de lá. Quando esses arquivos estiverem montados como sobreposição de mods, o executável roda na pasta do jogo com a sobreposição aplicada.
+
 ### Encerrar a sessão pelo controle
 
 Pressione **HOME + L3** juntos no **mesmo controle** (HOME/Guia + **clique no analógico esquerdo**). A confirmação abre na hora, sem precisar segurar, com **Cancelar** selecionado. Só o controle que abriu o diálogo pode navegar nele. Enquanto o diálogo está aberto, a ponte nativa suspende a entrada desse controle no Steam e no jogo do jogador; os demais continuam jogando.

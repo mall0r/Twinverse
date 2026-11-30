@@ -13,14 +13,20 @@ from pydantic import ValidationError
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, Gtk  # noqa: E402
 
 from src.core import Config, Utils
-from src.core.i18n import LANGUAGE_EN, LANGUAGE_PT_BR, set_language, t
+from src.core.i18n import LANGUAGE_EN, LANGUAGE_PT_BR, TRANSLATIONS, set_language, t
 from src.gui.pages.layout_settings_page import LayoutSettingsPage
 from src.gui.widgets.game_mod_row import GameModRow
-from src.gui.widgets.player_row import PlayerRow
-from src.models import GameModConfig, PlayerInstanceConfig, Profile
+from src.gui.widgets.player_row import (
+    INSTANCE_IDLE,
+    INSTANCE_RUNNING,
+    INSTANCE_STARTING,
+    INSTANCE_STOPPING,
+    PlayerRow,
+)
+from src.models import GameModConfig, ModLauncherConfig, PlayerInstanceConfig, Profile
 from src.services.cmd_builder import CommandBuilder
 from src.services.game_mods import (
     InstalledSteamGame,
@@ -375,6 +381,77 @@ def test_player_row_mods_section_lifecycle_and_retranslation(gtk_display, tmp_pa
     assert len(reloaded._mod_rows) == 0
     assert reloaded.get_config().game_mods is None
     assert not get_game_mod_dir(Config.get_steam_home_path(0), "common", "Dragons Dogma 2").exists()
+
+
+def test_player_mod_launcher_lifecycle_and_retranslation(gtk_display, monkeypatch):
+    """Save executable references and forward Run only for a running player, even with its overlay off."""
+    instance_num = 1
+    game = GameModConfig(INSTALL_DIR="Hollow Knight", ENABLED=False)
+    launcher = ModLauncherConfig(path="tools/coop-helper.sh", location="home")
+    home = Config.get_steam_home_path(instance_num)
+    mod_dir = ensure_game_mod_dir(home, game.library_namespace, game.install_dir)
+    source = home / launcher.path
+    source.parent.mkdir()
+    source.touch()
+
+    dialog = Mock()
+    dialog.open_finish.return_value = Gio.File.new_for_path(str(source))
+    make_dialog = Mock(return_value=dialog)
+    monkeypatch.setattr(Gtk, "FileDialog", make_dialog)
+    register = Mock(return_value=launcher)
+    monkeypatch.setattr("src.gui.widgets.player_row.register_mod_launcher", register)
+
+    page = LayoutSettingsPage()
+    profile = Profile(player_configs=[PlayerInstanceConfig(), PlayerInstanceConfig(GAME_MODS=[game])])
+    page.load_data(profile, {"joystick": [], "audio": []}, {})
+    player = page.get_player_row(instance_num)
+    mod_row = player._mod_rows[0]
+    saves, runs = [], []
+    page.connect("settings-changed", lambda page: saves.append(page.get_data()["player_configs"][instance_num]))
+    page.connect("mod-launcher-run-requested", lambda _page, *request: runs.append(request))
+
+    mod_row.launcher_add_button.emit("clicked")
+    make_dialog.assert_called_once_with(title=t("mods.launcher_select_title", game=game.display_name), modal=True)
+    assert dialog.set_initial_folder.call_args.args[0].get_path() == str(mod_dir)
+    callback, callback_row = dialog.open.call_args.args[2:]
+    callback(dialog, None, callback_row)
+    register.assert_called_once_with(instance_num, game, source)
+    assert len(saves) == 1
+    saved_game = saves[0].game_mods[0]
+    assert saved_game.launchers == [launcher]
+    assert not saved_game.enabled
+    assert game.launchers == []
+
+    launcher_row = mod_row._launcher_rows[0]
+    assert launcher_row.get_first_child().get_text() == source.name
+    assert not launcher_row.run_button.get_sensitive()
+    assert launcher_row.run_button.get_tooltip_text() == t("mods.launcher_stopped")
+    for state in (INSTANCE_STARTING, INSTANCE_RUNNING, INSTANCE_STOPPING, INSTANCE_IDLE):
+        player.set_instance_state(state)
+        assert launcher_row.run_button.get_sensitive() == (state == INSTANCE_RUNNING)
+        launcher_row.run_button.emit("clicked")
+        if state != INSTANCE_RUNNING:
+            mod_row.emit("launcher-run-requested", saved_game, launcher)
+    assert runs == [(instance_num, saved_game, launcher)]
+
+    player.set_instance_state(INSTANCE_RUNNING)
+    player.load_config(saves[0])
+    mod_row = player._mod_rows[0]
+    launcher_row = mod_row._launcher_rows[0]
+    assert launcher_row.run_button.get_sensitive()
+    translated_add = f"{mod_row.launcher_add_button.get_label()} [PT]"
+    monkeypatch.setitem(TRANSLATIONS[LANGUAGE_PT_BR], "mods.launcher_add", translated_add)
+    set_language(LANGUAGE_PT_BR)
+    assert mod_row.launcher_add_button.get_label() == translated_add
+    assert launcher_row.run_button.get_tooltip_text() == t("mods.launcher_run", launcher=source.name)
+    assert launcher_row.remove_button.get_tooltip_text() == t("mods.launcher_remove", launcher=source.name)
+
+    launcher_row.remove_button.emit("clicked")
+    assert len(saves) == 2
+    assert saves[-1].game_mods[0].launchers == []
+    assert saved_game.launchers == [launcher]
+    assert mod_row._launcher_rows == []
+    assert source.is_file() and mod_dir.is_dir()
 
 
 def test_layout_settings_page_propagates_installed_games_to_players(gtk_display):

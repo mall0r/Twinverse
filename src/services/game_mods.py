@@ -16,13 +16,16 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from src.core import Config, Utils
+from src.models import GameModConfig, ModLauncherConfig
 from src.services.steam_library import (
     MODS_DIR_NAME,
     _iter_subdirs,
@@ -35,6 +38,7 @@ from src.services.steam_library import (
 )
 
 logger = logging.getLogger(__name__)
+_LAUNCHERS_DIR = ".tw-mod-launchers"
 
 
 @dataclass(frozen=True)
@@ -288,6 +292,53 @@ def discover_installed_steam_games(
 
     games.sort(key=lambda game: (game.display_name.lower(), game.install_dir.lower(), game.library_namespace))
     return games
+
+
+def _launcher_game_dir(game: GameModConfig) -> Optional[Path]:
+    visible = get_visible_steam_root()
+    if game.library_namespace == "common":
+        return visible / "steamapps/common" / game.install_dir
+    host_home = Utils.get_host_home() if Utils.is_flatpak() else None
+    for root in parse_external_library_folders(visible, get_host_steam_root(visible)):
+        if game.library_namespace == f"ext_{_safe_folder_key(os.path.normpath(str(root)))}":
+            return translate_host_path_to_visible(root, Path.home(), host_home) / "steamapps/common" / game.install_dir
+    return None
+
+
+def register_mod_launcher(instance_num: int, game: GameModConfig, source: Path) -> ModLauncherConfig:
+    """Register a visible executable in place or copy it into the player's home."""
+    source = source.resolve(strict=True)
+    if not source.is_file():
+        raise ValueError("Choose an executable file, not a directory or special file.")
+    if source.suffix.lower() == ".desktop":
+        raise ValueError("Select the executable or script itself, not a desktop shortcut.")
+    with source.open("rb") as stream:
+        windows = source.suffix.lower() in (".exe", ".com") or stream.read(2) == b"MZ"
+
+    home = Config.get_steam_home_path(instance_num).resolve()
+    if source.is_relative_to(home):
+        return ModLauncherConfig(PATH=source.relative_to(home).as_posix(), WINDOWS=windows)
+
+    game_dir = _launcher_game_dir(game)
+    if game_dir is not None:
+        game_dir = game_dir.resolve()
+        if source.is_relative_to(game_dir):
+            return ModLauncherConfig(PATH=source.relative_to(game_dir).as_posix(), LOCATION="game", WINDOWS=windows)
+
+    # The host home (and portal-selected paths) may not be visible inside bwrap.
+    # Keep standalone tools out of the overlay so they work even if added mid-session.
+    parent = home / _LAUNCHERS_DIR / game.library_namespace / _safe_folder_key(game.install_dir)
+    parent.mkdir(parents=True, exist_ok=True)
+    copy_dir = Path(tempfile.mkdtemp(dir=parent))
+    destination = copy_dir / source.name
+    try:
+        shutil.copy2(source, destination)
+        if not windows:
+            destination.chmod(stat.S_IMODE(destination.stat().st_mode) | stat.S_IXUSR)
+    except OSError:
+        shutil.rmtree(copy_dir, ignore_errors=True)
+        raise
+    return ModLauncherConfig(PATH=destination.relative_to(home).as_posix(), WINDOWS=windows)
 
 
 def open_directory_in_file_manager(path: Path) -> bool:

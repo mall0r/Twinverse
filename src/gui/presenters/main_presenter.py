@@ -2,6 +2,7 @@
 
 import logging
 import threading
+from pathlib import PurePosixPath
 from typing import Optional
 
 from gi.repository import Adw, GLib, Gtk
@@ -24,6 +25,7 @@ from src.gui.widgets.player_row import (
     INSTANCE_STOPPING,
 )
 from src.gui.windows import EndSessionOverlay, MainWindow, PreferencesWindow
+from src.models import GameModConfig, ModLauncherConfig
 from src.services import (
     ControllerShortcutMonitor,
     DeviceHotplugMonitor,
@@ -474,6 +476,22 @@ class MainPresenter:
         except Exception as e:
             logger.exception("Failed to open terminal for instance %s: %s", instance_num + 1, e)
             ErrorDialog(prefs_window, t("common.error"), ErrorHandler.format_error(e)).present()
+
+    def on_mod_launcher_run_requested(self, instance_num: int, game: GameModConfig, launcher: ModLauncherConfig):
+        """Launch the helper off the GTK thread; its exit need not close the player's Steam."""
+        row = self._get_player_row(instance_num)
+        if row is None or row.get_instance_state() != INSTANCE_RUNNING:
+            return
+
+        def run():
+            try:
+                self._instance_service.run_mod_launcher(instance_num, game, launcher)
+            except Exception as error:
+                logger.exception("Mod launcher failed for instance %s", instance_num + 1)
+                message = t("mods.launcher_run_error", launcher=PurePosixPath(launcher.path).name, error=error)
+                GLib.idle_add(lambda: self.window.show_toast(message, level=ERROR))
+
+        threading.Thread(target=run, name=f"mod-launcher-{instance_num + 1}", daemon=True).start()
 
     def on_preferences_clicked(self):
         """Handle preferences menu clicked."""

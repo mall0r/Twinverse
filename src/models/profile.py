@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+from pathlib import PurePosixPath
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
@@ -26,8 +27,27 @@ DEFAULT_PLAYER_NAME = "Player"
 _DEFAULT_PLAYER_NAMES = frozenset({DEFAULT_PLAYER_NAME, *(cat["player.default_name"] for cat in TRANSLATIONS.values())})
 
 
+class ModLauncherConfig(BaseModel):
+    """An executable in the player's private home or mounted game directory."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    path: str = Field(alias="PATH")
+    location: Literal["home", "game"] = Field(default="home", alias="LOCATION")
+    windows: bool = Field(default=False, alias="WINDOWS")
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        """Keep saved launcher paths relative to their declared root."""
+        path = PurePosixPath(value)
+        if not path.parts or path.is_absolute() or ".." in path.parts or "\x00" in value:
+            raise ValueError("Launcher path must be relative to the player's home or game directory.")
+        return path.as_posix()
+
+
 class GameModConfig(BaseModel):
-    """Per-player mod overlay configuration for one installed Steam game."""
+    """Per-player mod overlay and extra executables for one installed Steam game."""
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -35,6 +55,13 @@ class GameModConfig(BaseModel):
     name: Optional[str] = Field(default=None, alias="NAME")
     library_namespace: str = Field(default="common", alias="LIBRARY_NAMESPACE")
     enabled: bool = Field(default=True, alias="ENABLED")
+    launchers: List[ModLauncherConfig] = Field(default_factory=list, alias="LAUNCHERS")
+
+    @field_validator("launchers")
+    @classmethod
+    def deduplicate_launchers(cls, value: List[ModLauncherConfig]) -> List[ModLauncherConfig]:
+        """Keep one entry per executable location."""
+        return list({(launcher.location, launcher.path): launcher for launcher in value}.values())
 
     @field_validator("install_dir", mode="before")
     @classmethod

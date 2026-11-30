@@ -103,6 +103,12 @@ Run `./run.sh` from the extracted source directory. It compiles GResources, inst
 3. For each player marked **Not installed**, click **Install Steam**. Steam opens in desktop mode without Gamescope. Sign in to that player's account, then exit that Steam client. Once installed, **Start Player** opens just that client for setup.
 4. When all checked players are **Ready**, click **Launch Session** (`Ctrl+Enter`). Twinverse minimizes after their clients are running. **Stop Player** stops one client; **End Session** in the main window stops them all.
 
+### Run a mod executable
+
+In **Player Setup → Mods**, add the Steam game, then choose **Add Executable** on its card. Start that player’s instance and use the play button next to the file. The game itself can stay closed. Windows executables use the Proton tool, Steam Linux Runtime and prefix selected for that game in the player’s Steam. If Twinverse cannot determine the tool, select an installed Proton in that player’s **Properties → Compatibility** and try again.
+
+Executables already in the game directory or the player’s home are used in place. Files chosen elsewhere are copied individually into the player’s home. For a tool with sibling files, import the whole folder with the Mods folder button first and select the executable from there. When those files are mounted as a mod layer, the executable runs from the merged game directory.
+
 ### End a session from a controller
 
 Press **HOME + L3** together on the **same controller** (HOME/Guide + **click the left stick**). The confirmation opens immediately, without a long press, with **Cancel** selected. Only the controller that opened it can navigate it. While it is open, the native bridge pauses that pad's input to its Steam client and game; other players keep control.

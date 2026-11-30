@@ -8,6 +8,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from collections import deque
 from datetime import datetime
@@ -16,9 +17,11 @@ from typing import Optional
 
 from src.core import Config, Utils
 from src.core.exceptions import DependencyError, TwinverseError, VirtualDeviceError
+from src.core.i18n import t
 from src.core.logging import InstanceLog, get_logging_handle, get_run_id, log_context
-from src.models import PlayerInstanceConfig, Profile
+from src.models import GameModConfig, ModLauncherConfig, PlayerInstanceConfig, Profile
 
+from .game_mods import get_game_mod_dir
 from .instance_registry import (
     FLATPAK,
     NATIVE,
@@ -35,6 +38,7 @@ from .network import (
     select_steam_master_ipc_address,
     shared_network_ipc_shell_snippet,
 )
+from .steam_compat import resolve_game_install_path, resolve_proton_launch
 from .steam_library import sync_all_steam_manifests
 from .steam_probe import ClientUpdate, SteamClientProbe
 from .virtual_uinput import ENV_SHARE_REMOTE_PLAY_PORT
@@ -150,17 +154,20 @@ done
 exit 1
 """
 
-# Executed inside the host terminal emulator to attach an interactive shell
-# directly into the namespaces and environment of an already-running bwrap
-# instance without creating a second sandbox, OverlayFS mount, or input bridge.
+# Enter the live bwrap namespaces without creating new mounts or input devices.
+# With no command this is an interactive terminal on the host display; an
+# attached executable instead gets the sandbox's app environment.
 _NSENTER_ATTACH_SCRIPT = r"""
 target_pid=$1
 sandbox_home=$2
+shift 2
 if [ ! -d "/proc/$target_pid/ns" ]; then
     echo "Twinverse: instance process $target_pid is no longer running." >&2
     exit 1
 fi
 ns_flags=(--target "$target_pid" --preserve-credentials)
+joined_mount=
+joined_pid=
 for ns_pair in user:user mnt:mount ipc:ipc net:net pid:pid; do
     ns_file=${ns_pair%%:*}
     ns_opt=${ns_pair#*:}
@@ -168,8 +175,71 @@ for ns_pair in user:user mnt:mount ipc:ipc net:net pid:pid; do
     tgt_ns=$(readlink "/proc/$target_pid/ns/$ns_file" 2>/dev/null || true)
     if [ -n "$tgt_ns" ] && [ "$tgt_ns" != "$self_ns" ]; then
         ns_flags+=("--$ns_opt")
+        case "$ns_opt" in mount) joined_mount=1 ;; pid) joined_pid=1 ;; esac
     fi
 done
+
+if [ "$#" -gt 0 ]; then
+    if [ -z "$joined_mount" ] || [ -z "$joined_pid" ]; then
+        echo "Twinverse: the running instance's sandbox namespaces are unavailable." >&2
+        exit 1
+    fi
+    # Use the outer sandbox for PATH/libraries and per-player overrides. Do not
+    # apply any of these variables (especially LD_PRELOAD) to host-side nsenter.
+    app_env=("HOME=$sandbox_home")
+    IFS= read -r comm < "/proc/$target_pid/comm" || exit 1
+    while IFS= read -r -d '' entry; do
+        key=${entry%%=*}
+        case "$key" in
+            HOME|BASH_ENV|ENV|PWD|OLDPWD|SHLVL) continue ;;
+            DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|GAMESCOPE_WAYLAND_DISPLAY|GAMESCOPE_LIMITER_FILE|STEAM_GAME_DISPLAY_*)
+                [ "$comm" = gamescope ] && continue
+                ;;
+        esac
+        [[ "$entry" = *=* ]] && app_env+=("$entry")
+    done < "/proc/$target_pid/environ" || {
+        echo "Twinverse: could not read the running instance's environment." >&2
+        exit 1
+    }
+
+    if [ "$comm" = gamescope ]; then
+        # Gamescope itself has the host display. Find the environment it passed
+        # to Steam (or its reaper), but do not copy Steam-runtime library paths.
+        queue=("$target_pid")
+        found=
+        for ((i = 0; i < ${#queue[@]}; i++)); do
+            pid=${queue[i]}
+            if [ "$pid" != "$target_pid" ] && [ -r "/proc/$pid/environ" ]; then
+                graphics=()
+                gamescope_display=
+                while IFS= read -r -d '' entry; do
+                    case "$entry" in
+                        GAMESCOPE_WAYLAND_DISPLAY=?*) gamescope_display=1; graphics+=("$entry") ;;
+                        DISPLAY=*|WAYLAND_DISPLAY=*|XAUTHORITY=*|GAMESCOPE_LIMITER_FILE=*|STEAM_GAME_DISPLAY_*=*)
+                            graphics+=("$entry") ;;
+                    esac
+                done < "/proc/$pid/environ" 2>/dev/null
+                if [ -n "$gamescope_display" ]; then
+                    app_env+=("${graphics[@]}")
+                    found=1
+                    break
+                fi
+            fi
+            for children_file in /proc/"$pid"/task/*/children; do
+                [ -r "$children_file" ] || continue
+                children=()
+                read -ra children < "$children_file" 2>/dev/null || true
+                queue+=("${children[@]}")
+            done
+        done
+        if [ -z "$found" ]; then
+            echo "Twinverse: could not locate this instance's Gamescope display." >&2
+            exit 1
+        fi
+    fi
+    exec nsenter "${ns_flags[@]}" -- /usr/bin/env -i -- "${app_env[@]}" "$@"
+fi
+
 imported_home=""
 if [ -r "/proc/$target_pid/environ" ]; then
     while IFS= read -r -d '' entry; do
@@ -200,6 +270,30 @@ if [ -z "$imported_home" ] && [ -n "$sandbox_home" ]; then
 fi
 unset BASH_ENV LD_PRELOAD
 exec nsenter "${ns_flags[@]}" -- bash -c 'cd "$HOME" 2>/dev/null || true; exec bash -i' twinverse-shell
+"""
+
+_RUN_MOD_LAUNCHER_SCRIPT = r"""
+executable=$1
+compatdata=$2
+in_game=$3
+shift 3
+if [ ! -f "$executable" ]; then
+    printf 'Executable not found inside this instance: %s\n' "$executable" >&2
+    exit 1
+fi
+# A mounted mod can use the surrounding game files. Do not substitute an
+# unrelated original executable if the layer hasn't been mounted yet.
+if [ -n "$in_game" ] && [ -f "$in_game" ] && cmp -s -- "$executable" "$in_game"; then
+    executable=$in_game
+fi
+if [ -n "$compatdata" ]; then
+    mkdir -p -- "$compatdata" || exit 1
+elif [ ! -x "$executable" ]; then
+    printf 'File is not executable inside this instance: %s\n' "$executable" >&2
+    exit 1
+fi
+cd -- "${executable%/*}" || exit 1
+exec "$@" "$executable"
 """
 
 
@@ -884,9 +978,7 @@ class InstanceService:
         else:
             available = shutil.which("nsenter") is not None
         if not available:
-            raise DependencyError(
-                "nsenter is required to open a terminal inside a running instance (install util-linux)."
-            )
+            raise DependencyError("nsenter is required to attach to a running instance (install util-linux).")
 
     @classmethod
     def _find_native_sandbox_pid(
@@ -1019,8 +1111,7 @@ class InstanceService:
                     return int(pid_str)
             if result.returncode == 3:
                 raise TwinverseError(
-                    f"Cannot attach a terminal to running instance {instance_num + 1}: "
-                    "its sandbox does not use a user namespace."
+                    f"Cannot attach to running instance {instance_num + 1}: its sandbox does not use a user namespace."
                 )
             raise TwinverseError(f"Could not locate the running sandbox for instance {instance_num + 1}.")
 
@@ -1031,8 +1122,7 @@ class InstanceService:
                 return pid
             if missing_userns:
                 raise TwinverseError(
-                    f"Cannot attach a terminal to running instance {instance_num + 1}: "
-                    "its sandbox does not use a user namespace."
+                    f"Cannot attach to running instance {instance_num + 1}: its sandbox does not use a user namespace."
                 )
             if time.monotonic() >= deadline or self._running_instance_pgid(instance_num) is None:
                 break
@@ -1197,6 +1287,93 @@ class InstanceService:
                     isolate_network=active_profile.isolate_network,
                     bridge_command=bridge_command,
                 )
+
+    def run_mod_launcher(self, instance_num: int, game: GameModConfig, launcher: ModLauncherConfig) -> None:
+        """Run a helper in an existing instance. Call from a worker, since this waits for its exit."""
+        running_pgid = self._running_instance_pgid(instance_num)
+        if running_pgid is None:
+            raise TwinverseError(t("mods.launcher_stopped"))
+        self._ensure_host_nsenter()
+
+        from .cmd_builder import CommandBuilder
+
+        sandbox_home = Path.home()
+        player_home = Config.get_steam_home_path(instance_num)
+        compatdata = ""
+        application = []
+        if launcher.windows or Path(launcher.path).suffix.lower() in (".exe", ".com"):
+            launch = resolve_proton_launch(player_home, sandbox_home, game)
+            compatdata = str(launch.compatdata)
+            application = [
+                "/usr/bin/env",
+                "-u",
+                "WINEPREFIX",
+                "--",
+                *(f"{key}={value}" for key, value in launch.env.items()),
+                *launch.argv,
+            ]
+        directory = (
+            resolve_game_install_path(player_home, sandbox_home, game) if launcher.location == "game" else sandbox_home
+        )
+        executable = directory / launcher.path
+        merged = ""
+        if launcher.location == "home" and game.enabled:
+            mod_root = get_game_mod_dir(sandbox_home, game.library_namespace, game.install_dir)
+            if executable.is_relative_to(mod_root):
+                try:
+                    install_dir = resolve_game_install_path(player_home, sandbox_home, game)
+                except TwinverseError:
+                    pass  # The private copy is usable even if the game is no longer mounted.
+                else:
+                    merged = str(install_dir / executable.relative_to(mod_root))
+
+        target_pid = self._find_running_sandbox_pid(instance_num, running_pgid)
+        if self._running_instance_pgid(instance_num) != running_pgid:
+            raise TwinverseError(t("mods.launcher_stopped"))
+
+        command = [
+            "/bin/bash",
+            "-c",
+            _NSENTER_ATTACH_SCRIPT,
+            "twinverse-mod-launcher",
+            str(target_pid),
+            str(sandbox_home),
+            "/bin/sh",
+            "-c",
+            CommandBuilder.GAMESCOPE_RUNTIME_SETUP,
+            "twinverse-gamescope",
+            "/bin/sh",
+            "-c",
+            _RUN_MOD_LAUNCHER_SCRIPT,
+            "twinverse-mod-executable",
+            str(executable),
+            compatdata,
+            merged,
+            *application,
+        ]
+        host_env = os.environ.copy()
+        for key in ("BASH_ENV", "ENV", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH"):
+            host_env.pop(key, None)
+
+        with log_context(instance=instance_num + 1, phase="mod-launcher"), tempfile.TemporaryFile() as errors:
+            logger.info("Running mod executable %s in sandbox PID %s", launcher.path, target_pid)
+            process = Utils.flatpak_spawn_host(
+                command,
+                async_=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+                env=host_env,
+                cwd=Path("/"),
+                start_new_session=True,
+            )
+            status = process.wait()
+            if status and self._running_instance_pgid(instance_num) == running_pgid:
+                end = errors.seek(0, os.SEEK_END)
+                errors.seek(max(0, end - 4096))
+                diagnostic = errors.read(4096).decode(errors="replace").strip().splitlines()
+                detail = f": {diagnostic[-1]}" if diagnostic else ""
+                raise TwinverseError(f"Launcher exited with status {status}{detail}")
 
     @staticmethod
     def _read_proc_comm(pid: int, proc_root: Path = _PROC_ROOT) -> str:

@@ -54,6 +54,12 @@ class MainWindow(Adw.ApplicationWindow):
         )
         page.connect("devices-refresh-requested", lambda *_: self._presenter.on_devices_refresh_requested())
         page.connect("mods-refresh-requested", lambda *_: self._presenter.on_mods_refresh_requested())
+        page.connect(
+            "mod-launcher-run-requested",
+            lambda _w, instance_num, game, launcher: self._presenter.on_mod_launcher_run_requested(
+                instance_num, game, launcher
+            ),
+        )
         page.connect("toast-requested", lambda _w, message, level: self.show_toast(message, level=level))
         page.connect("summary-changed", lambda *_: self._update_session_summary())
         self.toolbar_view.set_content(page)
