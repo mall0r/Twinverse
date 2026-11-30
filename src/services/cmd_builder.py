@@ -98,14 +98,15 @@ exec "$@"
         """
         Build the final command array in the correct order.
 
-        [bwrap] -> [gamescope] -> [steam]  (when gamescope is enabled)
-        [bwrap] -> [steam]                  (when gamescope is disabled)
+        [bwrap] -> [gamescope, if enabled] -> [private session bus] -> [steam]
+        Standalone applications do not need the private Steam bus.
         """
         steam_cmd = application_command if application_command is not None else self._build_base_steam_command()
 
         bwrap_cmd = self._build_bwrap_command(self.instance_num)
 
         final_cmd = steam_cmd
+        display_cmd: List[str] = []
 
         if self.profile.use_gamescope:
             self._prepare_pipewire_config()
@@ -115,12 +116,17 @@ exec "$@"
             # Pass the instance's live limiter file through Steam to Proton.
             final_cmd = ["sh", "-c", self.GAMESCOPE_RUNTIME_SETUP, "twinverse-gamescope"] + final_cmd
 
-            final_cmd = gamescope_cmd + ["--"] + final_cmd
+            display_cmd = gamescope_cmd + ["--"]
             logger.info("Instance %s: launching with Gamescope", self.instance_num + 1)
         else:
             logger.info("Instance %s: launching without Gamescope (bwrap only)", self.instance_num + 1)
 
-        return bwrap_cmd + ["--"] + final_cmd
+        if application_command is None:
+            # Steam Runtime names its LaunchAlongsideSteam service using a PID local
+            # to the sandbox. Identical PIDs can route launches to the wrong player.
+            final_cmd = ["dbus-run-session", "--", *final_cmd]
+
+        return bwrap_cmd + ["--"] + display_cmd + final_cmd
 
     def _prepare_pipewire_config(self) -> None:
         """Match Steam's video capture to this instance's Gamescope source."""
