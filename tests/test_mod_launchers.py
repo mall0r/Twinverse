@@ -1,7 +1,10 @@
 """Check mod executable registration and attachment to the running player."""
 
 import os
+import signal
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -140,6 +143,89 @@ def test_player_stopping_during_resolution_is_not_attached(monkeypatch):
     with pytest.raises(TwinverseError, match="instance is running"):
         service.run_mod_launcher(0, GameModConfig(install_dir="Game"), ModLauncherConfig(path="tool.sh"))
     spawn.assert_not_called()
+
+
+@pytest.fixture
+def running_player(monkeypatch):
+    """Track a player whose host wrapper stays alive until shutdown finishes."""
+    service = InstanceService.__new__(InstanceService)
+    sandbox = Mock(pid=123, poll=Mock(return_value=None))
+    service.processes = {0: sandbox}
+    service.pids = {0: 123}
+    service.pgids = {0: 123}
+    service.termination_in_progress = False
+    service.finish_instance_log = Mock()
+    service._forget_instance = Mock()
+    service._cleanup_shared_resources = Mock()
+    service._ensure_host_nsenter = Mock()
+    service._find_running_sandbox_pid = Mock(return_value=456)
+    monkeypatch.setattr(Utils, "is_flatpak", lambda: True)
+    return service, sandbox
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("status", [-signal.SIGTERM, -signal.SIGKILL, 143, 137, 1])
+def test_launcher_exit_during_planned_stop_only_ignores_shutdown_signals(monkeypatch, running_player, bulk, status):
+    """Reap the launcher while the tracked instance wrapper is still alive."""
+    service, sandbox = running_player
+    waiting = threading.Event()
+    stopping = threading.Event()
+    finished = threading.Event()
+
+    def wait_for_launcher():
+        waiting.set()
+        assert stopping.wait(timeout=5)
+        return status
+
+    def stop_sandbox(*_args):
+        stopping.set()
+        assert finished.wait(timeout=5)
+        sandbox.poll.return_value = 143
+
+    service._terminate_flatpak_instance = Mock(side_effect=stop_sandbox)
+    monkeypatch.setattr(Utils, "flatpak_spawn_host", Mock(return_value=Mock(wait=wait_for_launcher)))
+
+    def run_mod():
+        try:
+            service.run_mod_launcher(0, GameModConfig(install_dir="Game"), ModLauncherConfig(path="tool.sh"))
+        finally:
+            finished.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        launcher = executor.submit(run_mod)
+        assert waiting.wait(timeout=5)
+        if bulk:
+            service.terminate_all()
+        else:
+            service.terminate_instance(0)
+        if status == 1:
+            with pytest.raises(TwinverseError, match="status 1"):
+                launcher.result(timeout=5)
+        else:
+            launcher.result(timeout=5)
+
+    assert not service.processes
+    service._terminate_flatpak_instance.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [1, 137, 143])
+@pytest.mark.parametrize("failed_stop", [False, True])
+def test_launcher_errors_are_still_reported_while_player_is_running(monkeypatch, running_player, status, failed_stop):
+    """Ignore only a current, intentional stop of the launcher's own instance."""
+    service, _sandbox = running_player
+    service._stopping_instances = {1}
+    if failed_stop:
+        service._terminate_flatpak_instance = Mock(side_effect=OSError("Failed to stop player"))
+        with pytest.raises(OSError, match="Failed to stop player"):
+            service.terminate_instance(0)
+
+    def spawn(_command, **kwargs):
+        kwargs["stderr"].write(b"detail from the launcher\n")
+        return Mock(wait=Mock(return_value=status))
+
+    monkeypatch.setattr(Utils, "flatpak_spawn_host", spawn)
+    with pytest.raises(TwinverseError, match=f"status {status}: detail from the launcher"):
+        service.run_mod_launcher(0, GameModConfig(install_dir="Game"), ModLauncherConfig(path="tool.sh"))
 
 
 def test_launcher_uses_the_merged_game_view_only_for_the_same_file_contents(tmp_path):

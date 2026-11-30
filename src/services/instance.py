@@ -45,6 +45,8 @@ from .virtual_uinput import ENV_SHARE_REMOTE_PLAY_PORT
 
 logger = logging.getLogger(__name__)
 _PROC_ROOT = Path("/proc")
+# Popen can report a signal directly, or nsenter/flatpak-spawn can return 128 + signal.
+_LAUNCHER_STOP_STATUSES = {code for sig in (signal.SIGTERM, signal.SIGKILL) for code in (-sig, 128 + sig)}
 
 # Pure-bash host-side helper used in Flatpak mode to locate the outermost
 # bubblewrap child PID for a running instance process group. Prefers a direct
@@ -325,6 +327,7 @@ class InstanceService:
         self.pids: dict[int, int] = {}
         self.pgids: dict[int, int] = {}
         self.processes: dict[int, ProcessHandle] = {}
+        self._stopping_instances: set[int] = set()
         self.termination_in_progress = False
 
         self._registry = InstanceRegistry()
@@ -1368,6 +1371,10 @@ class InstanceService:
                 start_new_session=True,
             )
             status = process.wait()
+            # The attached launcher can exit before Steam's host wrapper is reaped.
+            if status in _LAUNCHER_STOP_STATUSES and instance_num in getattr(self, "_stopping_instances", ()):
+                logger.debug("Mod launcher stopped with instance %s (status %s)", instance_num + 1, status)
+                return
             if status and self._running_instance_pgid(instance_num) == running_pgid:
                 end = errors.seek(0, os.SEEK_END)
                 errors.seek(max(0, end - 4096))
@@ -1710,6 +1717,16 @@ class InstanceService:
 
     def terminate_instance(self, instance_num: int) -> None:
         """Terminate a single Steam instance and all of its sub-session processes."""
+        stopping = getattr(self, "_stopping_instances", None)
+        if stopping is None:
+            stopping = self._stopping_instances = set()
+        stopping.add(instance_num)
+        try:
+            self._terminate_instance(instance_num)
+        finally:
+            stopping.discard(instance_num)
+
+    def _terminate_instance(self, instance_num: int) -> None:
         display_num = instance_num + 1
         with log_context(instance=display_num):
             if instance_num not in self.processes:
