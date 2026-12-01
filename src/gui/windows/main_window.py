@@ -42,6 +42,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_theme_changed(style, None)
         self._update_session_summary()
         subscribe(self.retranslate)
+        self.connect("notify::is-active", self._on_window_active_changed)
         self.connect("close-request", self._on_close_request)
 
     def _build_workspace(self):
@@ -315,7 +316,6 @@ class MainWindow(Adw.ApplicationWindow):
         if not self.is_active():
             send_desktop_notification("Twinverse", message, level)
         self.toast_overlay.show_toast(message, level, timeout)
-        return self.toast_overlay
 
     def show_error(self, message, title=None):
         """Present failures without interrupting or rebuilding the workspace."""
@@ -335,6 +335,10 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             self.add_css_class("light")
         self.theme_toggle_button.set_icon_name("moon-outline-symbolic" if style.get_dark() else "sun-outline-symbolic")
+
+    def _on_window_active_changed(self, _window, _pspec):
+        if self.is_active() and hasattr(self.layout_settings_page, "refresh_mod_launchers"):
+            self.layout_settings_page.refresh_mod_launchers()
 
     def _on_close_request(self, *_args):
         self._presenter.on_close_requested()

@@ -1378,8 +1378,20 @@ class InstanceService:
             if status and self._running_instance_pgid(instance_num) == running_pgid:
                 end = errors.seek(0, os.SEEK_END)
                 errors.seek(max(0, end - 4096))
-                diagnostic = errors.read(4096).decode(errors="replace").strip().splitlines()
-                detail = f": {diagnostic[-1]}" if diagnostic else ""
+                raw_lines = [
+                    line.strip() for line in errors.read(4096).decode(errors="replace").splitlines() if line.strip()
+                ]
+                diagnostic = [
+                    line
+                    for line in raw_lines
+                    if not (line.startswith("ERROR: ld.so: object ") and "wrong ELF class" in line)
+                ]
+                last_line = diagnostic[-1] if diagnostic else ""
+                if last_line.startswith("Executable not found inside this instance:"):
+                    raise TwinverseError(t("mods.launcher_missing"))
+                if last_line.startswith("File is not executable inside this instance:"):
+                    raise TwinverseError(t("mods.launcher_not_executable"))
+                detail = f": {last_line}" if last_line else ""
                 raise TwinverseError(f"Launcher exited with status {status}{detail}")
 
     @staticmethod

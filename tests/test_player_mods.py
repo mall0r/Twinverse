@@ -423,7 +423,8 @@ def test_player_mod_launcher_lifecycle_and_retranslation(gtk_display, monkeypatc
     assert game.launchers == []
 
     launcher_row = mod_row._launcher_rows[0]
-    assert launcher_row.get_first_child().get_text() == source.name
+    assert launcher_row.name_label.get_text() == source.name
+    assert not launcher_row.missing_label.get_visible()
     assert not launcher_row.run_button.get_sensitive()
     assert launcher_row.run_button.get_tooltip_text() == t("mods.launcher_stopped")
     for state in (INSTANCE_STARTING, INSTANCE_RUNNING, INSTANCE_STOPPING, INSTANCE_IDLE):
@@ -467,3 +468,63 @@ def test_layout_settings_page_propagates_installed_games_to_players(gtk_display)
     for row in page.player_rows:
         assert len(row._installed_games) == 1
         assert row._installed_games[0].install_dir == "Dragons Dogma 2"
+
+
+def test_missing_mod_launcher_shows_warning_disables_run_and_recovers(gtk_display):
+    """Missing extra executables show a red warning below them and cannot be launched."""
+    instance_num = 0
+    launcher = ModLauncherConfig(path="tools/start_dd2gether_lan.sh", location="home")
+    game = GameModConfig(INSTALL_DIR="Dragons Dogma 2", NAME="Dragon's Dogma 2", LAUNCHERS=[launcher])
+    home = Config.get_steam_home_path(instance_num)
+    executable = home / launcher.path
+    assert not executable.exists()
+
+    page = LayoutSettingsPage()
+    profile = Profile(num_players=1, player_configs=[PlayerInstanceConfig(GAME_MODS=[game])])
+    page.load_data(profile, {"joystick": [], "audio": []}, {0: True})
+    player = page.get_player_row(instance_num)
+    mod_row = player._mod_rows[0]
+    launcher_row = mod_row._launcher_rows[0]
+
+    runs: list[tuple] = []
+    toasts: list[tuple[str, str]] = []
+    page.connect("mod-launcher-run-requested", lambda _page, *req: runs.append(req))
+    page.connect("toast-requested", lambda _page, msg, level: toasts.append((msg, level)))
+
+    # Missing executable shows the red label below it and disables Run even while running.
+    assert launcher_row.is_missing is True
+    assert launcher_row.missing_label.get_visible() is True
+    assert launcher_row.missing_label.get_text() == t("mods.launcher_missing")
+    assert launcher_row.missing_label.has_css_class("inspector-mod-launcher-missing")
+    assert launcher_row.run_button.get_sensitive() is False
+    assert launcher_row.run_button.get_tooltip_text() == t("mods.launcher_missing_tooltip")
+
+    player.set_instance_state(INSTANCE_RUNNING)
+    assert launcher_row.run_button.get_sensitive() is False
+    launcher_row.run_button.emit("clicked")
+    assert runs == []
+
+    # Retranslation updates the red warning label and tooltip.
+    set_language(LANGUAGE_PT_BR)
+    assert launcher_row.missing_label.get_text() == t("mods.launcher_missing")
+    assert launcher_row.run_button.get_tooltip_text() == t("mods.launcher_missing_tooltip")
+    set_language(LANGUAGE_EN)
+
+    # Restoring the file and refreshing hides the warning and re-enables Run.
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.touch()
+    page.refresh_mod_launchers()
+    assert launcher_row.is_missing is False
+    assert launcher_row.missing_label.get_visible() is False
+    assert launcher_row.run_button.get_sensitive() is True
+
+    # Deleting the file externally before the UI refreshes still blocks launch and notifies once.
+    executable.unlink()
+    launcher_row.run_button.emit("clicked")
+    assert runs == []
+    assert launcher_row.is_missing is True
+    assert launcher_row.missing_label.get_visible() is True
+    assert launcher_row.run_button.get_sensitive() is False
+    assert len(toasts) == 1
+    assert toasts[0][1] == "error"
+    assert t("mods.launcher_missing") in toasts[0][0]

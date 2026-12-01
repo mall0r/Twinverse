@@ -5,7 +5,7 @@
 import logging
 import os
 import weakref
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional, Sequence
 
 import gi
@@ -35,6 +35,7 @@ from src.services.game_mods import (
     get_player_game_mod_dir,
     import_paths_to_mod_dir,
     list_game_mod_files,
+    mod_launcher_exists,
     open_directory_in_file_manager,
     register_mod_launcher,
     remove_game_mod_dir,
@@ -893,6 +894,7 @@ class PlayerRow(Gtk.Box):
         self.mods_expander = Gtk.Expander()
         self.mods_expander.add_css_class("inspector-env-expander")
         self.mods_expander.add_css_class("inspector-mods-expander")
+        self.mods_expander.connect("notify::expanded", self._on_mods_expander_toggled)
 
         self.refresh_mods_button = Gtk.Button(icon_name="twinverse-refresh-symbolic", valign=Gtk.Align.CENTER)
         self.refresh_mods_button.add_css_class("flat")
@@ -1053,12 +1055,26 @@ class PlayerRow(Gtk.Box):
         self._rebuild_mods_game_dropdown()
         self.refresh_mod_files()
 
+    def _launcher_availability(self, config: GameModConfig) -> list[bool]:
+        return [mod_launcher_exists(self._player_num, config, launcher) for launcher in config.launchers]
+
+    def refresh_mod_launchers(self) -> None:
+        """Re-check whether configured extra executables exist on disk."""
+        for mod_row in self._mod_rows:
+            cfg = mod_row.get_config()
+            mod_row.refresh_launcher_availability(self._launcher_availability(cfg))
+
+    def _on_mods_expander_toggled(self, expander, _pspec) -> None:
+        if expander.get_expanded():
+            self.refresh_mod_launchers()
+
     def refresh_mod_files(self) -> None:
-        """Reload staged mod file counts and previews from disk for every mod row."""
+        """Reload staged mod file counts, previews, and launcher availability from disk."""
         for mod_row in self._mod_rows:
             cfg = mod_row.get_config()
             mod_dir = get_player_game_mod_dir(self._player_num, cfg.library_namespace, cfg.install_dir)
             mod_row.refresh_files(list_game_mod_files(mod_dir))
+            mod_row.refresh_launcher_availability(self._launcher_availability(cfg))
 
     def _configured_mod_keys(self) -> set[tuple[str, str]]:
         return {(row.get_config().library_namespace, row.get_config().install_dir) for row in self._mod_rows}
@@ -1103,8 +1119,8 @@ class PlayerRow(Gtk.Box):
         if files is None:
             mod_dir = get_player_game_mod_dir(self._player_num, config.library_namespace, config.install_dir)
             files = list_game_mod_files(mod_dir)
-        mod_row = GameModRow(config, files)
-        mod_row.connect("changed", self._on_setting_changed)
+        mod_row = GameModRow(config, files, launcher_availability=self._launcher_availability(config))
+        mod_row.connect("changed", self._on_mod_row_changed)
         mod_row.connect("open-folder-requested", self._on_mod_open_folder_requested)
         mod_row.connect("add-files-requested", self._on_mod_add_files_requested)
         mod_row.connect("add-folder-requested", self._on_mod_add_folder_requested)
@@ -1216,9 +1232,24 @@ class PlayerRow(Gtk.Box):
             return
         mod_row.add_launcher(launcher)
 
+    def _on_mod_row_changed(self, mod_row: GameModRow) -> None:
+        if self._has_current_mod_row(mod_row):
+            mod_row.refresh_launcher_availability(self._launcher_availability(mod_row.get_config()))
+        self._on_setting_changed()
+
     def _on_mod_launcher_run_requested(self, mod_row: GameModRow, game: GameModConfig, launcher: ModLauncherConfig):
-        if self._state == INSTANCE_RUNNING and self._has_current_mod_row(mod_row):
-            self.emit("mod-launcher-run-requested", self._player_num, game, launcher)
+        if self._state != INSTANCE_RUNNING or not self._has_current_mod_row(mod_row):
+            return
+        if not mod_launcher_exists(self._player_num, game, launcher):
+            mod_row.refresh_launcher_availability(self._launcher_availability(game))
+            message = t(
+                "mods.launcher_run_error",
+                launcher=PurePosixPath(launcher.path).name,
+                error=t("mods.launcher_missing"),
+            )
+            self.emit("toast-requested", message, ERROR)
+            return
+        self.emit("mod-launcher-run-requested", self._player_num, game, launcher)
 
     def _import_mod_sources(self, mod_row: GameModRow, sources: Sequence[Path]) -> None:
         cfg = mod_row.get_config()
@@ -1230,6 +1261,7 @@ class PlayerRow(Gtk.Box):
             self.emit("toast-requested", t("mods.import_error", game=cfg.display_name, error=str(exc)), ERROR)
             return
         mod_row.refresh_files(list_game_mod_files(mod_dir))
+        mod_row.refresh_launcher_availability(self._launcher_availability(cfg))
         if count > 0:
             self.emit(
                 "toast-requested",
@@ -1493,6 +1525,7 @@ class PlayerRow(Gtk.Box):
         self._state = state
         self._is_running = state == INSTANCE_RUNNING
         for mod_row in self._mod_rows:
+            mod_row.refresh_launcher_availability(self._launcher_availability(mod_row.get_config()))
             mod_row.set_launchers_runnable(self._is_running)
         self._update_button_state()
         self._update_status_icon()

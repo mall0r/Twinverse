@@ -21,15 +21,17 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from src.core import Config, Utils
 from src.models import GameModConfig, ModLauncherConfig
 from src.services.steam_library import (
     MODS_DIR_NAME,
+    OVERLAY_DIR_NAME,
     _iter_subdirs,
     _safe_folder_key,
+    external_library_mirror_dir,
     is_steam_tool_folder,
     parse_external_library_folders,
     read_library_manifests,
@@ -303,6 +305,69 @@ def _launcher_game_dir(game: GameModConfig) -> Optional[Path]:
         if game.library_namespace == f"ext_{_safe_folder_key(os.path.normpath(str(root)))}":
             return translate_host_path_to_visible(root, Path.home(), host_home) / "steamapps/common" / game.install_dir
     return None
+
+
+def _private_launcher_game_dir(home: Path, game: GameModConfig) -> Optional[Path]:
+    if game.library_namespace == "common":
+        return home / ".local/share/Steam/steamapps/common" / game.install_dir
+    visible = get_visible_steam_root()
+    for root in parse_external_library_folders(visible, get_host_steam_root(visible)):
+        if game.library_namespace == f"ext_{_safe_folder_key(os.path.normpath(str(root)))}":
+            return external_library_mirror_dir(home, root) / "steamapps/common" / game.install_dir
+    return None
+
+
+def _is_existing_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_overlay_whiteout(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == 0 and os.minor(st.st_rdev) == 0
+
+
+def mod_launcher_exists(instance_num: int, game: GameModConfig, launcher: ModLauncherConfig) -> bool:
+    """Return True if the configured extra executable currently exists on disk."""
+    rel = PurePosixPath(launcher.path)
+    if not rel.parts or ".." in rel.parts or rel.is_absolute():
+        return False
+
+    home = Config.get_steam_home_path(instance_num)
+    if launcher.location == "home":
+        return _is_existing_file(home / launcher.path)
+
+    # For "game" launchers, inspect sandbox layers from top to bottom:
+    # overlay upper (honoring whiteouts/overrides) -> enabled mod layer -> host/private game dir.
+    upper = home / OVERLAY_DIR_NAME / game.library_namespace / _safe_folder_key(game.install_dir) / "upper"
+    if upper.is_dir():
+        probe = upper
+        for part in rel.parts:
+            probe = probe / part
+            if _is_overlay_whiteout(probe):
+                return False
+        if probe.exists() or probe.is_symlink():
+            return _is_existing_file(probe)
+
+    if game.enabled:
+        mod_dir = get_game_mod_dir(home, game.library_namespace, game.install_dir)
+        if _is_existing_file(mod_dir / launcher.path):
+            return True
+
+    game_dir = _launcher_game_dir(game)
+    if game_dir is not None and _is_existing_file(game_dir / launcher.path):
+        return True
+
+    private_dir = _private_launcher_game_dir(home, game)
+    if private_dir is not None and _is_existing_file(private_dir / launcher.path):
+        return True
+
+    return False
 
 
 def register_mod_launcher(instance_num: int, game: GameModConfig, source: Path) -> ModLauncherConfig:

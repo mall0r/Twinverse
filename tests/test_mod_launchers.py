@@ -13,14 +13,23 @@ from pydantic import ValidationError
 
 from src.core import Config, Utils
 from src.core.exceptions import TwinverseError
+from src.core.i18n import t
+from src.gui.notifications import ERROR
+from src.gui.presenters.main_presenter import MainPresenter
+from src.gui.widgets.player_row import INSTANCE_RUNNING
 from src.models import GameModConfig, ModLauncherConfig, PlayerInstanceConfig
-from src.services.game_mods import register_mod_launcher
+from src.services.game_mods import (
+    ensure_game_mod_dir,
+    mod_launcher_exists,
+    register_mod_launcher,
+)
 from src.services.instance import (
     _NSENTER_ATTACH_SCRIPT,
     _RUN_MOD_LAUNCHER_SCRIPT,
     InstanceService,
 )
 from src.services.steam_compat import ProtonLaunch
+from src.services.steam_library import OVERLAY_DIR_NAME, _safe_folder_key
 
 
 def test_registration_stages_outside_files_in_the_selected_player(tmp_path):
@@ -311,3 +320,126 @@ def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeyp
         "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-1",
         "GAMESCOPE_LIMITER_FILE": "/private/limiter",
     }
+
+
+def test_mod_launcher_exists_checks_home_game_mod_layer_and_overlay(monkeypatch, tmp_path):
+    """Detect extra executables across player home, host game install, mod layer, and overlay upper."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(Utils, "is_flatpak", lambda: False)
+    home = Config.get_steam_home_path(0)
+    game = GameModConfig(INSTALL_DIR="Dragons Dogma 2", ENABLED=True)
+
+    home_launcher = ModLauncherConfig(path="tools/helper.sh", location="home")
+    assert mod_launcher_exists(0, game, home_launcher) is False
+    target = home / home_launcher.path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.touch()
+    assert mod_launcher_exists(0, game, home_launcher) is True
+
+    game_launcher = ModLauncherConfig(path="DD2gether/run.sh", location="game")
+    assert mod_launcher_exists(0, game, game_launcher) is False
+
+    # Present only in the mod layer: visible when mods enabled, missing when disabled.
+    mod_dir = ensure_game_mod_dir(home, game.library_namespace, game.install_dir)
+    mod_exec = mod_dir / game_launcher.path
+    mod_exec.parent.mkdir(parents=True, exist_ok=True)
+    mod_exec.touch()
+    assert mod_launcher_exists(0, game, game_launcher) is True
+    assert mod_launcher_exists(0, game.model_copy(update={"enabled": False}), game_launcher) is False
+
+    # Present in host game install: visible even when mod overlay is disabled.
+    host_exec = tmp_path / ".local/share/Steam/steamapps/common/Dragons Dogma 2" / game_launcher.path
+    host_exec.parent.mkdir(parents=True, exist_ok=True)
+    host_exec.touch()
+    assert mod_launcher_exists(0, game.model_copy(update={"enabled": False}), game_launcher) is True
+
+    # OverlayFS whiteout in upper hides lower layers.
+    upper = home / OVERLAY_DIR_NAME / game.library_namespace / _safe_folder_key(game.install_dir) / "upper"
+    upper_exec = upper / game_launcher.path
+    upper_exec.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("src.services.game_mods._is_overlay_whiteout", lambda path: path == upper_exec)
+    assert mod_launcher_exists(0, game, game_launcher) is False
+
+
+def test_launcher_missing_and_not_executable_messages_ignore_ld_preload_noise(monkeypatch, running_player):
+    """Surface clean localized errors and filter benign 32-bit ld.so preload warnings."""
+    service, _sandbox = running_player
+    ld_noise = (
+        b"ERROR: ld.so: object '/home/user/.tw-in/lib32/libtwinverse_udev.so' "
+        b"from LD_PRELOAD cannot be preloaded (wrong ELF class: ELFCLASS32): ignored.\n"
+    )
+
+    def spawn_with(stderr_bytes: bytes):
+        def _spawn(_command, **kwargs):
+            kwargs["stderr"].write(stderr_bytes)
+            return Mock(wait=Mock(return_value=1))
+
+        return _spawn
+
+    monkeypatch.setattr(
+        Utils,
+        "flatpak_spawn_host",
+        spawn_with(b"Executable not found inside this instance: /home/u/tool.sh\n" + ld_noise),
+    )
+    with pytest.raises(TwinverseError, match=t("mods.launcher_missing")):
+        service.run_mod_launcher(0, GameModConfig(install_dir="Game"), ModLauncherConfig(path="tool.sh"))
+
+    monkeypatch.setattr(
+        Utils,
+        "flatpak_spawn_host",
+        spawn_with(b"File is not executable inside this instance: /home/u/tool.sh\n" + ld_noise),
+    )
+    with pytest.raises(TwinverseError, match=t("mods.launcher_not_executable")):
+        service.run_mod_launcher(0, GameModConfig(install_dir="Game"), ModLauncherConfig(path="tool.sh"))
+
+
+def test_presenter_mod_launcher_error_runs_idle_callback_once_and_never_loops(monkeypatch):
+    """Failed or missing extra executables notify once via a non-repeating GLib.idle_add callback."""
+    presenter = MainPresenter.__new__(MainPresenter)
+    presenter.window = Mock()
+    # Even if show_toast returned a truthy object, the GLib callback itself must return False.
+    presenter.window.show_toast.return_value = object()
+    row = Mock()
+    row.get_instance_state.return_value = INSTANCE_RUNNING
+    presenter._get_player_row = Mock(return_value=row)
+    presenter._instance_service = Mock()
+
+    game = GameModConfig(INSTALL_DIR="Dragons Dogma 2")
+    launcher = ModLauncherConfig(path="tools/missing.sh", location="home")
+
+    # 1. Missing executable is caught before launching and notifies once without spawning a worker.
+    presenter.on_mod_launcher_run_requested(0, game, launcher)
+    presenter._instance_service.run_mod_launcher.assert_not_called()
+    row.refresh_mod_launchers.assert_called_once()
+    presenter.window.show_toast.assert_called_once()
+    assert presenter.window.show_toast.call_args.kwargs["level"] == ERROR
+    assert t("mods.launcher_missing") in presenter.window.show_toast.call_args.args[0]
+
+    # 2. If the executable exists on disk but fails to start, the scheduled GLib callback returns False.
+    presenter.window.show_toast.reset_mock()
+    row.refresh_mod_launchers.reset_mock()
+    home = Config.get_steam_home_path(0)
+    existing = home / launcher.path
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.touch()
+    presenter._instance_service.run_mod_launcher.side_effect = TwinverseError("boom")
+
+    scheduled: list[tuple] = []
+    done = threading.Event()
+
+    def fake_idle_add(func, *args):
+        scheduled.append((func, args))
+        done.set()
+        return 1
+
+    monkeypatch.setattr("src.gui.presenters.main_presenter.GLib.idle_add", fake_idle_add)
+    presenter.on_mod_launcher_run_requested(0, game, launcher)
+    assert done.wait(timeout=5)
+    assert len(scheduled) == 1
+    callback, args = scheduled[0]
+    result = callback(*args)
+    assert result is False
+    row.refresh_mod_launchers.assert_called_once()
+    presenter.window.show_toast.assert_called_once()
+    assert presenter.window.show_toast.call_args.kwargs["level"] == ERROR
+    assert "boom" in presenter.window.show_toast.call_args.args[0]

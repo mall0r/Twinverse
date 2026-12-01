@@ -123,3 +123,13 @@ def test_the_level_of_the_message_reaches_the_desktop(monkeypatch):
     MainWindow.show_toast(window, "a Steam nao abriu", level=ERROR)
 
     assert sent == [("Twinverse", "a Steam nao abriu", ERROR)]
+
+
+def test_show_toast_returns_none_for_glib_idle_safety(monkeypatch):
+    """Returning None prevents accidental GLib.idle_add infinite loops."""
+    window = Mock()
+    window.is_active.return_value = True
+
+    result = MainWindow.show_toast(window, "Launcher failed", level=ERROR)
+
+    assert result is None

@@ -3,7 +3,7 @@
 # flake8: noqa: E402
 
 from pathlib import PurePosixPath
-from typing import Sequence
+from typing import Optional, Sequence
 
 import gi
 
@@ -19,33 +19,68 @@ _MAX_PREVIEW_FILES = 4
 
 
 class _LauncherRow(Gtk.Box):
-    """A compact filename with icon actions so long names don't widen the inspector."""
+    """A compact filename with icon actions and optional missing-file warning."""
 
-    def __init__(self, launcher: ModLauncherConfig):
+    def __init__(self, launcher: ModLauncherConfig, missing: bool = False):
         """Build one entry in the game's list of executables."""
-        super().__init__(spacing=6)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self._name = PurePosixPath(launcher.path).name
-        label = Gtk.Label(
+        self._missing = bool(missing)
+
+        header = Gtk.Box(spacing=6)
+        self.name_label = Gtk.Label(
             label=self._name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, max_width_chars=24
         )
-        label.set_tooltip_text(launcher.path)
-        label.add_css_class("inspector-mod-files")
-        self.append(label)
+        self.name_label.set_tooltip_text(launcher.path)
+        self.name_label.add_css_class("inspector-mod-files")
+        header.append(self.name_label)
 
         self.run_button = Gtk.Button(icon_name="twinverse-play-symbolic", valign=Gtk.Align.CENTER)
         self.run_button.add_css_class("inspector-mod-action")
-        self.append(self.run_button)
+        header.append(self.run_button)
 
         self.remove_button = Gtk.Button(icon_name="twinverse-close-symbolic", valign=Gtk.Align.CENTER)
         self.remove_button.add_css_class("flat")
         self.remove_button.add_css_class("inspector-env-remove")
-        self.append(self.remove_button)
+        header.append(self.remove_button)
+        self.append(header)
+
+        self.missing_label = Gtk.Label(
+            label=t("mods.launcher_missing"),
+            xalign=0,
+            wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            max_width_chars=30,
+            visible=self._missing,
+        )
+        self.missing_label.add_css_class("inspector-mod-launcher-missing")
+        self.append(self.missing_label)
+
+    @property
+    def is_missing(self) -> bool:
+        """Return whether this executable is currently missing on disk."""
+        return self._missing
+
+    def set_missing(self, missing: bool, runnable: bool) -> None:
+        """Update missing-file warning visibility and Run button sensitivity."""
+        self._missing = bool(missing)
+        self.sync_actions(runnable)
 
     def sync_actions(self, runnable: bool) -> None:
-        """Update launch availability and localized action labels."""
+        """Update launch availability, missing warning, and localized action labels."""
+        self.missing_label.set_text(t("mods.launcher_missing"))
+        self.missing_label.set_visible(self._missing)
+
+        can_run = bool(runnable) and not self._missing
         run_label = t("mods.launcher_run", launcher=self._name)
-        self.run_button.set_sensitive(runnable)
-        self.run_button.set_tooltip_text(run_label if runnable else t("mods.launcher_stopped"))
+        self.run_button.set_sensitive(can_run)
+        if self._missing:
+            run_tooltip = t("mods.launcher_missing_tooltip")
+        elif runnable:
+            run_tooltip = run_label
+        else:
+            run_tooltip = t("mods.launcher_stopped")
+        self.run_button.set_tooltip_text(run_tooltip)
         self.run_button.update_property([Gtk.AccessibleProperty.LABEL], [run_label])
 
         remove_label = t("mods.launcher_remove", launcher=self._name)
@@ -66,7 +101,13 @@ class GameModRow(Gtk.Box):
         "launcher-run-requested": (GObject.SignalFlags.RUN_FIRST, None, (GObject.TYPE_PYOBJECT, GObject.TYPE_PYOBJECT)),
     }
 
-    def __init__(self, config: GameModConfig, files: Sequence[str] = (), **kwargs):
+    def __init__(
+        self,
+        config: GameModConfig,
+        files: Sequence[str] = (),
+        launcher_availability: Optional[Sequence[bool]] = None,
+        **kwargs,
+    ):
         """Build the overlay controls and the independent executable list."""
         super().__init__(**kwargs)
         self.set_orientation(Gtk.Orientation.VERTICAL)
@@ -144,27 +185,37 @@ class GameModRow(Gtk.Box):
         self.launcher_add_button.connect("clicked", lambda *_args: self.emit("add-launcher-requested"))
         self._launchers_box.append(self.launcher_add_button)
         self.append(self._launchers_box)
-        for launcher in self._config.launchers:
-            self._append_launcher_row(launcher)
+        availability = list(launcher_availability) if launcher_availability is not None else []
+        for index, launcher in enumerate(self._config.launchers):
+            missing = not availability[index] if index < len(availability) else False
+            self._append_launcher_row(launcher, missing=missing)
 
         self._sync_ui()
 
-    def _append_launcher_row(self, launcher: ModLauncherConfig) -> None:
-        row = _LauncherRow(launcher)
-        row.run_button.connect("clicked", self._on_launcher_run_clicked)
-        row.remove_button.connect("clicked", self._on_launcher_remove_clicked)
+    def _append_launcher_row(self, launcher: ModLauncherConfig, missing: bool = False) -> None:
+        row = _LauncherRow(launcher, missing=missing)
+        row.run_button.connect("clicked", lambda _button, r=row: self._on_launcher_run_clicked(r))
+        row.remove_button.connect("clicked", lambda _button, r=row: self._on_launcher_remove_clicked(r))
         row.sync_actions(self._launchers_runnable)
         self._launcher_rows.append(row)
         self._launchers_box.append(row)
 
-    def add_launcher(self, launcher: ModLauncherConfig) -> None:
+    def add_launcher(self, launcher: ModLauncherConfig, missing: bool = False) -> None:
         """Add a registered executable reference without modifying its file."""
         if launcher in self._config.launchers:
+            idx = self._config.launchers.index(launcher)
+            if idx < len(self._launcher_rows):
+                self._launcher_rows[idx].set_missing(missing, self._launchers_runnable)
             return
         launcher = launcher.model_copy(deep=True)
         self._config.launchers.append(launcher)
-        self._append_launcher_row(launcher)
+        self._append_launcher_row(launcher, missing=missing)
         self.emit("changed")
+
+    def refresh_launcher_availability(self, availability: Sequence[bool]) -> None:
+        """Update missing-file indicators and Run sensitivity for each configured executable."""
+        for row, exists in zip(self._launcher_rows, availability):
+            row.set_missing(not exists, self._launchers_runnable)
 
     def set_launchers_runnable(self, runnable: bool) -> None:
         """Allow manual launches only while the owning player is running."""
@@ -173,15 +224,13 @@ class GameModRow(Gtk.Box):
             for row in self._launcher_rows:
                 row.sync_actions(runnable)
 
-    def _on_launcher_run_clicked(self, button) -> None:
-        row = button.get_parent()
-        if not self._launchers_runnable or row not in self._launcher_rows:
+    def _on_launcher_run_clicked(self, row: _LauncherRow) -> None:
+        if not self._launchers_runnable or row not in self._launcher_rows or row.is_missing:
             return
         config = self.get_config()
         self.emit("launcher-run-requested", config, config.launchers[self._launcher_rows.index(row)])
 
-    def _on_launcher_remove_clicked(self, button) -> None:
-        row = button.get_parent()
+    def _on_launcher_remove_clicked(self, row: _LauncherRow) -> None:
         if row not in self._launcher_rows:
             return
         self._config.launchers.pop(self._launcher_rows.index(row))

@@ -34,7 +34,7 @@ from src.services import (
     KdeManager,
     SteamVerifier,
 )
-from src.services.game_mods import discover_installed_steam_games
+from src.services.game_mods import discover_installed_steam_games, mod_launcher_exists
 from src.services.steam_probe import is_update_progress
 from src.services.virtual_uinput import SOCK_SUBDIR_NAME, STAGED_DIR_NAME
 
@@ -482,16 +482,31 @@ class MainPresenter:
         row = self._get_player_row(instance_num)
         if row is None or row.get_instance_state() != INSTANCE_RUNNING:
             return
+        launcher_name = PurePosixPath(launcher.path).name
+        if not mod_launcher_exists(instance_num, game, launcher):
+            if hasattr(row, "refresh_mod_launchers"):
+                row.refresh_mod_launchers()
+            message = t("mods.launcher_run_error", launcher=launcher_name, error=t("mods.launcher_missing"))
+            self.window.show_toast(message, level=ERROR)
+            return
 
         def run():
             try:
                 self._instance_service.run_mod_launcher(instance_num, game, launcher)
             except Exception as error:
                 logger.exception("Mod launcher failed for instance %s", instance_num + 1)
-                message = t("mods.launcher_run_error", launcher=PurePosixPath(launcher.path).name, error=error)
-                GLib.idle_add(lambda: self.window.show_toast(message, level=ERROR))
+                message = t("mods.launcher_run_error", launcher=launcher_name, error=error)
+                GLib.idle_add(self._on_mod_launcher_error, instance_num, message)
 
         threading.Thread(target=run, name=f"mod-launcher-{instance_num + 1}", daemon=True).start()
+
+    def _on_mod_launcher_error(self, instance_num: int, message: str) -> bool:
+        """Report a failed extra executable once on the GTK thread and refresh availability."""
+        row = self._get_player_row(instance_num)
+        if row is not None and hasattr(row, "refresh_mod_launchers"):
+            row.refresh_mod_launchers()
+        self.window.show_toast(message, level=ERROR)
+        return GLib.SOURCE_REMOVE
 
     def on_preferences_clicked(self):
         """Handle preferences menu clicked."""

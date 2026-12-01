@@ -388,6 +388,11 @@ class LayoutSettingsPage(Gtk.Box):
         for row in self.player_rows:
             row.set_installed_games(self._installed_games)
 
+    def refresh_mod_launchers(self):
+        """Re-check extra executable availability across every player inspector row."""
+        for row in self.player_rows:
+            row.refresh_mod_launchers()
+
     def _on_roster_selection_changed(self, _list, row):
         if row is not None and not self._is_loading and not self._syncing_roster_selection:
             pos = row.get_index()
