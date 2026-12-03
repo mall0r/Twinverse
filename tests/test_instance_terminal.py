@@ -24,7 +24,7 @@ from src.services.instance_registry import NATIVE, InstanceRecord
 @pytest.mark.parametrize("flatpak", [False, True])
 @pytest.mark.parametrize("steamdeck", [False, True])
 def test_terminal_matches_start_except_application(monkeypatch, tmp_path, flatpak, steamdeck):
-    """Verify terminal launches preserve instance isolation and environment."""
+    """Use the same sandbox for both launches, but give only Steam a private D-Bus session."""
     service = InstanceService.__new__(InstanceService)
     service.logger = Mock()
     service.device_manager = Mock()
@@ -72,10 +72,10 @@ def test_terminal_matches_start_except_application(monkeypatch, tmp_path, flatpa
     service.launch_instance(profile, 1, use_gamescope_override=False)
     service._sync_app_manifests.assert_called_once_with(tmp_path / "player 1")
     _, start_command, start_env = launch.call_args.args
-    steam_command = ["steam", "-private_ip_override", "192.0.2.2"]
-    assert start_command[-len(steam_command) :] == steam_command
-    assert "-steamdeck" not in start_command
-    assert command == start_command[: -len(steam_command)] + ["/usr/bin/konsole", "--separate", "-e", "bash", "-i"]
+    application_start = command.index("--") + 1
+    assert command[:application_start] == start_command[:application_start]
+    assert command[application_start:] == ["/usr/bin/konsole", "--separate", "-e", "bash", "-i"]
+    assert start_command[application_start:] == ["dbus-run-session", "--", "steam", "-private_ip_override", "192.0.2.2"]
     assert terminal_env == start_env == {"ENABLE_GAMESCOPE_WSI": "0", "PULSE_SINK": "player-output"}
     assert command[0] == "bwrap"
     assert "--unshare-pid" in command

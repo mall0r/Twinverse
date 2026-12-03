@@ -1,8 +1,10 @@
 """Pure, connector-keyed per-monitor tiling, independent of profile models."""
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
+
+DEFAULT_VIRTUAL_RESOLUTION = (1920, 1080)
 
 
 @dataclass(frozen=True)
@@ -47,10 +49,18 @@ class MonitorPlan:
 
 @dataclass
 class TilingPlan:
-    """Connected monitor placements and instances exceeding their capacity."""
+    """Physical placements, unassigned players and Remote Play virtual players."""
 
     monitors: list[MonitorPlan]
     unassigned: list[int]
+    virtual_players: list[int] = field(default_factory=list)
+
+    def get_placement(self, player: int) -> tuple[MonitorPlan, tuple[float, float, float, float]] | None:
+        """Return the connected monitor and proportional tile for a physically placed player."""
+        for monitor in self.monitors:
+            if player in monitor.players:
+                return monitor, monitor.template.rectangles[monitor.players.index(player)]
+        return None
 
 
 def monitor_key(display: Mapping[str, Any], index: int) -> str:
@@ -58,12 +68,49 @@ def monitor_key(display: Mapping[str, Any], index: int) -> str:
     return display.get("name") or f"monitor-{display.get('id', index)}"
 
 
-def build_tiling_plan(instances: list[int], displays: Sequence[Mapping[str, Any]], monitor_layouts: dict) -> TilingPlan:
+def build_tiling_plan(
+    instances: Sequence[int], displays: Sequence[Mapping[str, Any]], monitor_layouts: Mapping[str, Any]
+) -> TilingPlan:
     """Reserve connected explicit assignments first, then fill holes in display order.
 
     Stale/excluded and repeated assignments are ignored. Overflow is never placed
     on another player's rectangle. All returned mutable containers are new.
     """
+    return _build_tiling_plan(instances, displays, monitor_layouts, remote_players=set(), fullscreen=False)
+
+
+def build_session_tiling_plan(
+    instances: Sequence[int],
+    displays: Sequence[Mapping[str, Any]],
+    monitor_layouts: Mapping[str, Any],
+    *,
+    remote_players: Iterable[int] = (),
+    fullscreen: bool = False,
+) -> TilingPlan | None:
+    """Plan explicit layouts or fullscreen Remote Play; return None for legacy layouts.
+
+    A connected fullscreen template permits virtual overflow. With no displays,
+    the fullscreen flag or a saved fullscreen template suffices. Virtual players
+    have no host connector or physical placement.
+    """
+    remotes = set(instances).intersection(remote_players)
+    if not monitor_layouts and not (remotes and (fullscreen or not displays)):
+        return None
+    return _build_tiling_plan(instances, displays, monitor_layouts, remote_players=remotes, fullscreen=fullscreen)
+
+
+def _template_id(config: Any) -> str:
+    return config.get("template", "fullscreen") if isinstance(config, Mapping) else config.template
+
+
+def _build_tiling_plan(
+    instances: Sequence[int],
+    displays: Sequence[Mapping[str, Any]],
+    monitor_layouts: Mapping[str, Any],
+    *,
+    remote_players: set[int],
+    fullscreen: bool,
+) -> TilingPlan:
     selected = list(dict.fromkeys(instances))
     selected_set = set(selected)
     claimed = set()
@@ -72,18 +119,36 @@ def build_tiling_plan(instances: list[int], displays: Sequence[Mapping[str, Any]
     for index, (_, display) in enumerate(ordered):
         key = monitor_key(display, index)
         config = monitor_layouts.get(key, {})
-        template_id = config.get("template", "fullscreen") if isinstance(config, dict) else config.template
-        saved = config.get("players", []) if isinstance(config, dict) else config.players
-        template = TEMPLATES[template_id]
+        template = TEMPLATES[_template_id(config)]
+        saved = config.get("players", []) if isinstance(config, Mapping) else config.players
         players: list[int | None] = [None] * template.capacity
         for slot, player in enumerate(saved[: template.capacity]):
             if type(player) is int and player in selected_set and player not in claimed:
                 players[slot] = player
                 claimed.add(player)
         monitors.append(MonitorPlan(key, index, dict(display), template, players))
-    remaining = iter(player for player in selected if player not in claimed)
+    allow_virtual = False
+    if remote_players and len(selected) > sum(monitor.template.capacity for monitor in monitors):
+        if monitors:
+            allow_virtual = any(monitor.template.id == "fullscreen" for monitor in monitors)
+        else:
+            allow_virtual = fullscreen or any(
+                _template_id(config) == "fullscreen" for config in monitor_layouts.values()
+            )
+
+    pending = [player for player in selected if player not in claimed]
+    if allow_virtual:
+        pending.sort(key=lambda player: player in remote_players)
+    remaining = iter(pending)
     for monitor in monitors:
         for slot, player in enumerate(monitor.players):
             if player is None:
                 monitor.players[slot] = next(remaining, None)
-    return TilingPlan(monitors, list(remaining))
+
+    plan = TilingPlan(monitors, [])
+    for player in remaining:
+        if allow_virtual and player in remote_players:
+            plan.virtual_players.append(player)
+        else:
+            plan.unassigned.append(player)
+    return plan

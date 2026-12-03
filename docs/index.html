@@ -744,6 +744,12 @@ ujust add-user-to-input-group</code></pre>
             </li>
           </ul>
 
+          <h4 id="player-remote-play">Steam Remote Play</h4>
+          <p>
+            <span data-lang-block="en">Open <strong>Session Layout → Steam Remote Play</strong> and check the players who will stream. In a fullscreen layout, a remote player without a free physical space gets a virtual monitor card alongside the real ones. Each card has a single list of resolutions across different aspect ratios; your selection is saved for that player. Enable Remote Play and pair the device in the player's visible Steam setup client first, then use <strong>Launch Session</strong>. See the <a href="https://github.com/mall0r/Twinverse#steam-remote-play">host requirements</a>.</span>
+            <span data-lang-block="pt">Abra <strong>Layout da Sessão → Steam Remote Play</strong> e marque quem vai jogar à distância. Em um layout de tela cheia, o jogador remoto sem espaço físico livre recebe um cartão de monitor virtual ao lado dos monitores reais. Cada cartão tem uma única lista de resoluções com diferentes proporções, e a escolha é salva para aquele jogador. Ative o Remote Play e pareie o dispositivo no Steam do jogador enquanto a janela de configuração estiver visível. Depois, use <strong>Iniciar Sessão</strong>. Consulte os <a href="https://github.com/mall0r/Twinverse#steam-remote-play">requisitos do host</a>.</span>
+          </p>
+
           <div class="tabs">
             <div class="tab-list" role="tablist">
               <button class="tab-btn" role="tab" aria-selected="true" data-tab="layout-multi">
@@ -829,6 +835,10 @@ ujust add-user-to-input-group</code></pre>
             <li>
               <span data-lang-block="en"><strong>Audio → Output device:</strong> Choose <strong>Default</strong> for the system output, or select a PipeWire/PulseAudio sink (<code>PULSE_SINK</code>). The same blue/yellow dots distinguish a current choice from a remembered, disconnected output. Number badges (e.g., <code>01, 02</code>) show who else uses that sink; unlike a controller, it is still selectable.</span>
               <span data-lang-block="pt"><strong>Áudio → Dispositivo de saída:</strong> Escolha <strong>Padrão</strong> para usar a saída do sistema ou selecione uma saída PipeWire/PulseAudio (<code>PULSE_SINK</code>). Os mesmos pontos azul e amarelo distinguem a seleção atual de uma saída salva, mas desconectada. Os números (por exemplo, <code>01, 02</code>) indicam quem mais usa a saída; ao contrário de um controle, ela continua disponível para seleção.</span>
+            </li>
+            <li>
+              <span data-lang-block="en"><strong>Remote Play audio:</strong> For a player enabled under <a href="#player-remote-play">Session Layout → Steam Remote Play</a>, <strong>Default</strong> plays sound only on the remote device. Pick a specific output to also hear that player on the host.</span>
+              <span data-lang-block="pt"><strong>Áudio de Remote Play:</strong> Para um jogador marcado em <a href="#player-remote-play">Layout da Sessão → Steam Remote Play</a>, a saída <strong>Padrão</strong> toca apenas no dispositivo remoto. Selecione uma saída específica para ouvir também no computador.</span>
             </li>
             <li>
               <span data-lang-block="en"><strong>Network → Guest IP:</strong> Skip this field on the default shared network. It is disabled, but any saved value is kept. Only for <a href="#feature-networking">isolation with <code>pasta</code></a>, leave it blank for automatic selection or enter an unused address on your subnet (e.g., <code>192.168.1.240/24</code> on a <code>192.168.1.0/24</code> LAN).</span>

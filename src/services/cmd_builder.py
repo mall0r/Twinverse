@@ -5,13 +5,19 @@ import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from src.core.exceptions import TwinverseError
+from src.core.exceptions import DependencyError, TwinverseError
+from src.core.i18n import t
 from src.core.utils import Utils
 from src.models import Profile
 from src.services.device_manager import DeviceManager
 from src.services.host_opener_guard import build_host_opener_mounts
 from src.services.kwin_layout import INSTANCE_ENV
 from src.services.network import steam_private_ip_override
+from src.services.remote_play import (
+    check_remote_play_host,
+    remote_play_command,
+    stage_remote_play,
+)
 from src.services.steam_library import build_shared_steam_mounts
 from src.services.virtual_uinput import (
     ENV_HIDRAW_FILTER,
@@ -33,6 +39,7 @@ class CommandBuilder:
     """Builds the launch commands for Steam instances."""
 
     MANGOAPP_CONFIG = Path(".config/twinverse/mangoapp.conf")
+    PIPEWIRE_GAMESCOPE_CONFIG = Path(".config/pipewire/client.conf.d/90-twinverse-gamescope.conf")
     GAMESCOPE_TOUCH_MODE_ENV = "gamescope_touch_click_mode"
     # Steam can change the mode after startup (Gamescope #2582). Gamescope's
     # ConVar environment parser splits on "=", so avoid Lua's equality operator.
@@ -93,25 +100,45 @@ exec "$@"
         self.home_path = home_path
         self.virtual_joystick_path = virtual_joystick_path
         self.input_bridge_command: Optional[List[str]] = None
+        self._virtual_uinput_staged = False
 
     def build_command(self, application_command: Optional[List[str]] = None) -> List[str]:
         """
         Build the final command array in the correct order.
 
-        [bwrap] -> [gamescope, if enabled] -> [private session bus] -> [steam]
-        Standalone applications do not need the private Steam bus.
+        [bwrap] -> [private media graph, if enabled] -> [gamescope] -> [session bus] -> [steam]
+        Standalone applications do not need a private media graph or Steam bus.
         """
         steam_cmd = application_command if application_command is not None else self._build_base_steam_command()
 
+        remote_play = application_command is None and self.profile.remote_play_enabled(self.instance_num)
         bwrap_cmd = self._build_bwrap_command(self.instance_num)
+        virtual_display = False
+        media_cmd: List[str] = []
+        if remote_play:
+            if not self._virtual_uinput_staged:
+                raise DependencyError(t("error.remote_play_input"))
+            plan = self.device_manager.get_session_tiling_plan(self.profile)
+            virtual_display = plan is not None and self.instance_num in plan.virtual_players
+            local_sink = self.device_info.get("audio_device_id_for_instance") or ""
+            check_remote_play_host(virtual_display=virtual_display, local_audio=bool(local_sink))
+            bwrap_cmd.extend(stage_remote_play(self.instance_num))
+            media_cmd = remote_play_command(local_sink)
 
         final_cmd = steam_cmd
         display_cmd: List[str] = []
 
         if self.profile.use_gamescope:
-            self._prepare_pipewire_config()
-            should_add_grab_flags = self.device_info.get("should_add_grab_flags", False)
-            gamescope_cmd = self._build_gamescope_command(should_add_grab_flags)
+            if remote_play:
+                # Steam's default video target is unambiguous on a private graph.
+                (self.home_path / self.PIPEWIRE_GAMESCOPE_CONFIG).unlink(missing_ok=True)
+            else:
+                self._prepare_pipewire_config()
+            if virtual_display:
+                logger.info("Instance %s: using a virtual fullscreen display", self.instance_num + 1)
+                gamescope_cmd = self._build_gamescope_command(False, virtual_display=True)
+            else:
+                gamescope_cmd = self._build_gamescope_command(self.device_info.get("should_add_grab_flags", False))
 
             # Pass the instance's live limiter file through Steam to Proton.
             final_cmd = ["sh", "-c", self.GAMESCOPE_RUNTIME_SETUP, "twinverse-gamescope"] + final_cmd
@@ -126,11 +153,11 @@ exec "$@"
             # to the sandbox. Identical PIDs can route launches to the wrong player.
             final_cmd = ["dbus-run-session", "--", *final_cmd]
 
-        return bwrap_cmd + ["--"] + display_cmd + final_cmd
+        return bwrap_cmd + ["--"] + media_cmd + display_cmd + final_cmd
 
     def _prepare_pipewire_config(self) -> None:
         """Match Steam's video capture to this instance's Gamescope source."""
-        config_path = self.home_path / ".config/pipewire/client.conf.d/90-twinverse-gamescope.conf"
+        config_path = self.home_path / self.PIPEWIRE_GAMESCOPE_CONFIG
         config_path.parent.mkdir(parents=True, exist_ok=True)
         node_name = f"twinverse-gamescope-{self.instance_num}"
         # Both clients read this drop-in through the existing isolated home.
@@ -152,9 +179,14 @@ stream.rules = [
             encoding="utf-8",
         )
 
-    def _build_gamescope_command(self, should_add_grab_flags: bool) -> List[str]:
-        """Build the Gamescope command."""
-        width, height = self.device_manager.get_instance_dimensions(self.profile, self.instance_num)
+    def _build_gamescope_command(self, should_add_grab_flags: bool, *, virtual_display: bool = False) -> List[str]:
+        """Build the Gamescope command for a physical or virtual display."""
+        width: Optional[int]
+        height: Optional[int]
+        if virtual_display:
+            width, height = self.profile.get_virtual_resolution(self.instance_num)
+        else:
+            width, height = self.device_manager.get_instance_dimensions(self.profile, self.instance_num)
         if not width or not height:
             # Returning an empty command would turn the final line into
             # "bwrap ... -- -- ...", and bwrap would fail on a program named
@@ -172,10 +204,12 @@ stream.rules = [
             "-H", str(height),
             "-w", str(width),
             "-h", str(height),
-            "--adaptive-sync",
         ]
         # fmt: on
+        if virtual_display:
+            return [*cmd, "--backend", "headless", "-r", "60"]
 
+        cmd.append("--adaptive-sync")
         refresh_rate = self.device_manager.get_instance_refresh_rate(self.profile, self.instance_num)
         if refresh_rate:
             cmd.extend(["-r", str(refresh_rate), "-o", str(refresh_rate)])
@@ -250,6 +284,7 @@ stream.rules = [
         # Stage native virtual uinput + hotplug bridge before device isolation so
         # we know whether the physical controller will be bridged dynamically.
         virtual_uinput = stage_virtual_uinput(self.home_path, orig_home)
+        self._virtual_uinput_staged = virtual_uinput is not None
 
         # fmt: off
         cmd = [

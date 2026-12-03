@@ -9,7 +9,6 @@ from gi.repository import Gio, GLib
 
 from src.core.config import Config, ensure_private_dir
 from src.core.i18n import TRANSLATIONS
-from src.core.tiling import build_tiling_plan
 from src.models import Profile
 from src.services.device_manager import DeviceManager
 from src.services.kwin_layout import INTERFACE, OBJECT_PATH, KwinLayoutResolver
@@ -66,8 +65,8 @@ class KdeManager:
                 return
             instances = profile.layout_indices()
             placements = None
-            if profile.monitor_layouts:
-                plan = build_tiling_plan(instances, DeviceManager().get_screen_info(), profile.monitor_layouts)
+            plan = DeviceManager().get_session_tiling_plan(profile)
+            if plan is not None:
                 monitor_names = [monitor.key for monitor in plan.monitors]
                 placements = {
                     str(player): {
@@ -79,6 +78,7 @@ class KdeManager:
                     for slot, player in enumerate(monitor.players)
                     if player is not None
                 }
+                instances = [instance for instance in instances if str(instance) in placements]
             else:
                 monitor_names = [monitor.name for monitor in DeviceManager.get_ordered_monitors()]
             signature: tuple[object, ...] = (script_name, tuple(monitor_names), tuple(instances))

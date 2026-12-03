@@ -15,9 +15,10 @@ gi.require_version("Gdk", "4.0")  # noqa: E402
 import pydbus
 from gi.repository import Gdk
 from screeninfo import get_monitors
+from screeninfo.common import ScreenInfoError
 
 from src.core import LayoutCalculator
-from src.core.tiling import build_tiling_plan
+from src.core.tiling import MonitorPlan, TilingPlan, build_session_tiling_plan
 from src.core.utils import format_input_device_name
 from src.models import Profile
 
@@ -153,7 +154,11 @@ class DeviceManager:
     @staticmethod
     def get_ordered_monitors():
         """Put the primary monitor first, preserving the order of other outputs."""
-        monitors = get_monitors()
+        try:
+            monitors = get_monitors()
+        except ScreenInfoError as exc:
+            logger.debug("No monitors available from screeninfo: %s", exc)
+            return []
         primary_name = None
         if monitors and not any(monitor.is_primary for monitor in monitors):
             # Flatpak's screeninfo backend may omit primary status. Plasma's
@@ -234,22 +239,32 @@ class DeviceManager:
             return 0
         return index
 
-    def get_instance_placement(self, profile: Profile, instance_num: int):
-        """Return (MonitorPlan, proportional rectangle), or None when unassigned.
+    def get_session_tiling_plan(self, profile: Profile) -> Optional[TilingPlan]:
+        """Resolve physical and virtual placements from current screens, or leave legacy layout in use."""
+        fullscreen = not profile.is_splitscreen_mode
+        remote_players = profile.remote_play_players()
+        if not profile.monitor_layouts and not remote_players:
+            return None  # Legacy callers use their existing discovery path.
+        return build_session_tiling_plan(
+            profile.layout_indices(),
+            self.get_screen_info(),
+            profile.monitor_layouts,
+            remote_players=remote_players,
+            fullscreen=fullscreen,
+        )
 
-        This helper is for explicit monitor layouts; legacy callers retain their
-        existing slot calculation. Discovery is refreshed on every invocation.
-        """
-        plan = build_tiling_plan(profile.layout_indices(), self.get_screen_info(), profile.monitor_layouts)
-        for monitor in plan.monitors:
-            if instance_num in monitor.players:
-                return monitor, monitor.template.rectangles[monitor.players.index(instance_num)]
-        return None
+    def get_instance_placement(
+        self, profile: Profile, instance_num: int
+    ) -> Optional[Tuple[MonitorPlan, Tuple[float, float, float, float]]]:
+        """Return the physical placement from a session tiling plan, if available."""
+        plan = self.get_session_tiling_plan(profile)
+        return plan.get_placement(instance_num) if plan is not None else None
 
     def get_instance_refresh_rate(self, profile: Profile, instance_num: int) -> Optional[int]:
         """Return the assigned monitor's current rate in Gamescope's integer Hz."""
-        if profile.monitor_layouts:
-            placement = self.get_instance_placement(profile, instance_num)
+        plan = self.get_session_tiling_plan(profile)
+        if plan is not None:
+            placement = plan.get_placement(instance_num)
             rate = placement[0].display.get("refresh_rate_mhz", 0) if placement else 0
             return max(1, int(rate / 1000 + 0.5)) if rate > 0 else None
         monitors = sorted(self.get_screen_info(), key=lambda monitor: monitor["id"])
@@ -264,11 +279,12 @@ class DeviceManager:
         """
         Calculate instance dimensions, accounting for splitscreen.
 
-        The selected instances are laid out in groups of four, following the
-        configured placement order, so a partial selection still fills the split.
+        A session plan supplies physical tiles only. Without one, selected
+        splitscreen instances are laid out in groups of four as before.
         """
-        if profile.monitor_layouts:
-            placement = self.get_instance_placement(profile, instance_num)
+        plan = self.get_session_tiling_plan(profile)
+        if plan is not None:
+            placement = plan.get_placement(instance_num)
             if placement is None:
                 return None, None
             monitor, (_, _, width, height) = placement

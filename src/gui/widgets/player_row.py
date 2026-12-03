@@ -198,6 +198,9 @@ class PlayerRow(Gtk.Box):
         self._is_loading = False
         self._is_verified = False
         self._is_running = False
+        self._gamescope_enabled = True
+        self._remote_play_enabled = False
+        self.virtual_resolution: tuple[int, int] | None = None
         self._network_isolation_enabled = False
         self._state = INSTANCE_IDLE
         self._status_detail = ""
@@ -424,6 +427,9 @@ class PlayerRow(Gtk.Box):
         self._sync_audio_item_map()
         self.audio_row.set_list_factory(self._create_audio_list_factory(self.audio_row))
         audio_field, self._audio_label = self._create_field(t("player.output_device_label"), self.audio_row)
+        self._remote_play_audio_help = self._help_label(t("player.remote_play_audio_help"))
+        self._remote_play_audio_help.set_visible(False)
+        audio_field.append(self._remote_play_audio_help)
         audio_section.append(audio_field)
 
         self._content.append(Gtk.Separator())
@@ -981,6 +987,7 @@ class PlayerRow(Gtk.Box):
 
             self._audio_heading_label.set_label(t("player.audio_section"))
             self._audio_label.set_label(t("player.output_device_label"))
+            self._remote_play_audio_help.set_text(t("player.remote_play_audio_help"))
 
             self._network_heading_label.set_label(t("player.network_section"))
             self.guest_ip_row.set_placeholder_text(t("player.guest_ip_placeholder"))
@@ -1430,6 +1437,25 @@ class PlayerRow(Gtk.Box):
             self._parent_page._handle_grab_input_exclusivity(self._player_num)
         self._on_setting_changed()
 
+    def is_remote_play_enabled(self) -> bool:
+        """Return the saved setting regardless of Gamescope availability."""
+        return self._remote_play_enabled
+
+    def set_remote_play_enabled(self, enabled: bool):
+        """Apply the Session Layout toggle and update the audio guidance."""
+        if self._remote_play_enabled != enabled:
+            self._remote_play_enabled = enabled
+            self._sync_remote_play_audio_help()
+            self._on_setting_changed()
+
+    def _sync_remote_play_audio_help(self):
+        self._remote_play_audio_help.set_visible(self._gamescope_enabled and self.is_remote_play_enabled())
+
+    def set_remote_play_availability(self, gamescope_enabled: bool):
+        """Show the audio hint only when Gamescope Remote Play can apply."""
+        self._gamescope_enabled = gamescope_enabled
+        self._sync_remote_play_audio_help()
+
     def set_parent_page(self, parent_page):
         """Delegate mouse-grab exclusivity to the page that owns all players."""
         self._parent_page = parent_page
@@ -1466,6 +1492,8 @@ class PlayerRow(Gtk.Box):
         try:
             self.set_player_name(config.name)
             self.grab_input_switch.set_active(config.grab_input_devices)
+            self.set_remote_play_enabled(config.remote_play)
+            self.virtual_resolution = config.virtual_resolution
             self._rebuild_joystick_model(config.physical_device_id, config.physical_device_name)
             self._rebuild_audio_model(config.audio_device_id, config.audio_device_name)
             self.guest_ip_row.set_text(config.guest_ip or "")
@@ -1501,6 +1529,8 @@ class PlayerRow(Gtk.Box):
             GRAB_INPUT_DEVICES=self.grab_input_switch.get_active(),
             AUDIO_DEVICE_ID=audio_id,
             AUDIO_DEVICE_NAME=audio_name,
+            REMOTE_PLAY=self.is_remote_play_enabled(),
+            VIRTUAL_RESOLUTION=self.virtual_resolution,
             ENV=self._collect_env_vars(),
             GUEST_IP=self.guest_ip_row.get_text().strip() or None,
             GAME_MODS=game_mods,

@@ -2,9 +2,9 @@
 
 # flake8: noqa: E402
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, gcd
 
 import gi
 
@@ -17,13 +17,33 @@ from gi.repository import Gdk, GLib, GObject, Graphene, Gsk, Gtk, Pango
 
 from src.core.i18n import TRANSLATIONS, ngettext, t, translate_template_title
 from src.core.layout import LayoutCalculator
-from src.core.tiling import TilingPlan, monitor_key
+from src.core.tiling import (
+    DEFAULT_VIRTUAL_RESOLUTION,
+    TEMPLATES,
+    TilingPlan,
+    monitor_key,
+)
 from src.gui.widgets.card_motion import CardMotion, CardRect, MovingCard
 from src.gui.widgets.tiling_picker import TilingPicker
 from src.models import DEFAULT_PLAYER_NAME
 
 _DEFAULT_PLAYER_NAMES = frozenset({DEFAULT_PLAYER_NAME, *(cat["player.default_name"] for cat in TRANSLATIONS.values())})
 _READY_STATUSES = frozenset({"Ready", *(cat["status.ready"] for cat in TRANSLATIONS.values())})
+_VIRTUAL_RESOLUTION_MODES = (
+    (1280, 720),
+    (1600, 900),
+    DEFAULT_VIRTUAL_RESOLUTION,
+    (2560, 1440),
+    (3840, 2160),
+    (1280, 800),
+    (1920, 1200),
+    (2560, 1600),
+    (1024, 768),
+    (1600, 1200),
+    (2560, 1080),
+    (3440, 1440),
+    (5120, 1440),
+)
 
 
 class _MonitorLayout(Gtk.LayoutManager):
@@ -143,7 +163,7 @@ class _MonitorCardLayout(Gtk.LayoutManager):
         picker_nat_w = 0
         if top_children:
             last_header_child = top_children[0].get_last_child()
-            if isinstance(last_header_child, TilingPicker):
+            if isinstance(last_header_child, (TilingPicker, Gtk.DropDown)):
                 picker_nat_w = last_header_child.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
         preferred_min_header_w = min(width, max(top_min_w, picker_nat_w))
 
@@ -205,8 +225,9 @@ class _PlayerSlot:
     status_icon: Gtk.Image
     controller_icon: Gtk.Image
     mouse_icon: Gtk.Image
+    dimensions: Gtk.Label
     instance: int | None
-    location: str
+    location: str = ""
 
 
 class LayoutPreview(Gtk.Box):
@@ -218,6 +239,7 @@ class LayoutPreview(Gtk.Box):
 
     __gsignals__ = {
         "template-selected": (GObject.SignalFlags.RUN_FIRST, None, (str, str)),
+        "virtual-resolution-selected": (GObject.SignalFlags.RUN_FIRST, None, (int, int, int)),
         "order-changed": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
         "player-activated": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
     }
@@ -229,6 +251,9 @@ class LayoutPreview(Gtk.Box):
         self.instances: list[int | None] = []
         self.monitor_slot_ranges: dict[str, tuple[int, int]] = {}
         self.tiling_pickers: dict[str, TilingPicker] = {}
+        self.virtual_resolution_pickers: dict[int, Gtk.DropDown] = {}
+        self._virtual_slots = range(0)
+        self._remote_players: set[int] = set()
         self._monitor_badges: dict[str, Gtk.Label] = {}
         self.slot_labels: list[str] = []
         self.monitor_grids: list[Gtk.Grid] = []
@@ -294,6 +319,9 @@ class LayoutPreview(Gtk.Box):
             self._clear_drag_state()
             self._allow_reposition = bool(editable if allow_reposition is None else allow_reposition)
             self._using_tiling = False
+            self._virtual_slots = range(0)
+            self._remote_players.clear()
+            self.virtual_resolution_pickers.clear()
             while child := self.get_first_child():
                 self.remove(child)
             self.instances = list(instances)
@@ -451,7 +479,7 @@ class LayoutPreview(Gtk.Box):
         self._append_monitor(header)
 
     def get_monitor_layouts(self):
-        """Export connected monitor assignments, never overflow/tray players."""
+        """Export connected monitor assignments, never virtual or tray slots."""
         return {
             key: {
                 "template": self.tiling_pickers[key]._selected or "fullscreen",
@@ -460,8 +488,16 @@ class LayoutPreview(Gtk.Box):
             for key, (start, end) in self.monitor_slot_ranges.items()
         }
 
-    def configure_tiling(self, plan: TilingPlan, editable: bool):
-        """Render exact monitor capacities, preserving holes and unassigned players."""
+    def configure_tiling(
+        self,
+        plan: TilingPlan,
+        editable: bool,
+        *,
+        virtual_resolutions: Mapping[int, tuple[int, int]] | None = None,
+        default_virtual_resolution: tuple[int, int] = DEFAULT_VIRTUAL_RESOLUTION,
+        remote_players: Iterable[int] = (),
+    ):
+        """Render physical slots, then virtual Remote Play displays, then the overflow tray."""
         self._motion.finish()
         self._pending_card_images.clear()
         self._updating = True
@@ -471,6 +507,8 @@ class LayoutPreview(Gtk.Box):
             self._clear_drag_state()
             self._allow_reposition = bool(editable)
             self._using_tiling = True
+            self._remote_players = set(remote_players).union(plan.virtual_players)
+            self.virtual_resolution_pickers.clear()
             while child := self.get_first_child():
                 self.remove(child)
             self.instances = []
@@ -484,44 +522,20 @@ class LayoutPreview(Gtk.Box):
             self._monitor_badges = {}
             self._slots = []
             for monitor in plan.monitors:
-                start = len(self.instances)
-                self.instances.extend(monitor.players)
-                self.monitor_slot_ranges[monitor.key] = (start, len(self.instances))
                 width = max(1, int(monitor.display.get("width") or 1920))
                 height = max(1, int(monitor.display.get("height") or 1080))
                 name = self._monitor_display_name(monitor.display)
-                self.monitor_names.append(name)
-                box = self._make_monitor_card()
-                header = self._make_monitor_header(name, width, height, 0, "fullscreen", "horizontal")
-                template_title = translate_template_title(monitor.template.id, monitor.template.title)
-                header._metadata_label.set_label(f"{width} × {height} · {template_title}")
-                occupied = sum(player is not None for player in monitor.players)
-                header._count_badge.set_label(
-                    t("preview.capacity_badge", occupied=occupied, total=monitor.template.capacity)
-                )
-                self._add_picker(header, monitor.key, monitor.template.id)
-                box.append(header)
-                grid = Gtk.Grid(
-                    column_homogeneous=True,
-                    row_homogeneous=True,
-                    column_spacing=6,
-                    row_spacing=6,
-                    hexpand=True,
-                    vexpand=True,
-                )
-                grid.add_css_class("canvas-monitor-grid")
-                self.monitor_grids.append(grid)
-                for local, (x, y, w, h) in enumerate(monitor.template.rectangles):
-                    slot = start + local
-                    self.slot_labels.append(t("preview.space_label", name=name, num=local + 1))
-                    geometry = (int(x * width), int(y * height), int(w * width), int(h * height))
-                    cell = self._make_slot(slot, self.instances[slot], name, geometry, compact=h < 1.0)
-                    grid.attach(cell, round(x * 2), round(y * 2), round(w * 2), round(h * 2))
-                frame = _MonitorFrame(ratio=width / height, obey_child=False, hexpand=True, vexpand=True)
-                frame.add_css_class("canvas-monitor-frame")
-                frame.set_child(grid)
-                box.append(frame)
-                self._append_monitor(box)
+                self._append_tiling_monitor(name, width, height, monitor.template, monitor.players, key=monitor.key)
+            virtual_start = len(self.instances)
+            if min(default_virtual_resolution) <= 0:
+                default_virtual_resolution = DEFAULT_VIRTUAL_RESOLUTION
+            resolutions = virtual_resolutions or {}
+            for player in plan.virtual_players:
+                resolution = resolutions.get(player, default_virtual_resolution)
+                if min(resolution) <= 0:
+                    resolution = default_virtual_resolution
+                self._append_virtual_monitor(player, resolution, default_virtual_resolution)
+            self._virtual_slots = range(virtual_start, len(self.instances))
             if plan.unassigned:
                 tray = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, hexpand=True)
                 title = Gtk.Label(label=t("preview.unassigned_title"), xalign=0)
@@ -550,6 +564,101 @@ class LayoutPreview(Gtk.Box):
                 self.append(tray)
         finally:
             self._updating = False
+
+    def _append_tiling_monitor(self, name, width, height, template, players, *, key=None):
+        start = len(self.instances)
+        self.instances.extend(players)
+        box = self._make_monitor_card()
+        header = self._make_monitor_header(name, width, height, 0, "fullscreen", "horizontal")
+        template_title = translate_template_title(template.id, template.title)
+        header._metadata_label.set_label(f"{width} × {height} · {template_title}")
+        occupied = sum(player is not None for player in players)
+        header._count_badge.set_label(t("preview.capacity_badge", occupied=occupied, total=template.capacity))
+        if key is not None:
+            self.monitor_names.append(name)
+            self.monitor_slot_ranges[key] = (start, len(self.instances))
+            self._add_picker(header, key, template.id)
+        box.append(header)
+        grid = Gtk.Grid(
+            column_homogeneous=True,
+            row_homogeneous=True,
+            column_spacing=6,
+            row_spacing=6,
+            hexpand=True,
+            vexpand=True,
+        )
+        grid.add_css_class("canvas-monitor-grid")
+        self.monitor_grids.append(grid)
+        for local, (x, y, w, h) in enumerate(template.rectangles):
+            slot = start + local
+            self.slot_labels.append(t("preview.space_label", name=name, num=local + 1))
+            geometry = (int(x * width), int(y * height), int(w * width), int(h * height))
+            cell = self._make_slot(slot, self.instances[slot], name, geometry, compact=h < 1.0)
+            grid.attach(cell, round(x * 2), round(y * 2), round(w * 2), round(h * 2))
+        frame = _MonitorFrame(ratio=width / height, obey_child=False, hexpand=True, vexpand=True)
+        frame.add_css_class("canvas-monitor-frame")
+        frame.set_child(grid)
+        box.append(frame)
+        self._append_monitor(box)
+        return header, frame
+
+    @staticmethod
+    def _virtual_resolution_label(width, height):
+        divisor = gcd(width, height)
+        w, h = width // divisor, height // divisor
+        # Use the conventional names for 16:10 and common ultrawide modes.
+        if (w, h) == (8, 5):
+            w, h = 16, 10
+        elif (w, h) in ((7, 3), (43, 18), (64, 27)):
+            w, h = 21, 9
+        return f"{width} × {height} · {w}:{h}"
+
+    def _append_virtual_monitor(self, player, resolution, default_resolution):
+        slot = len(self.instances)
+        name = t("preview.virtual_display_title", num=f"{player + 1:02d}")
+        template = TEMPLATES["fullscreen"]
+        header, frame = self._append_tiling_monitor(name, *resolution, template, [player])
+        metadata = header._metadata_label
+        modes = tuple(dict.fromkeys((*_VIRTUAL_RESOLUTION_MODES, default_resolution, resolution)))
+        picker = Gtk.DropDown.new_from_strings([self._virtual_resolution_label(*mode) for mode in modes])
+        picker.add_css_class("dock-select")
+        picker.set_halign(Gtk.Align.START)
+        picker.set_sensitive(self._allow_reposition)
+        tooltip = t("preview.virtual_resolution_tooltip", display=name)
+        picker.set_tooltip_text(tooltip)
+        picker.update_property([Gtk.AccessibleProperty.LABEL], [tooltip])
+        selected = modes.index(resolution)
+        picker.set_selected(selected)
+        header.append(picker)
+        self.virtual_resolution_pickers[player] = picker
+
+        def on_selected(dropdown, _pspec):
+            nonlocal selected
+            if self._updating or self.virtual_resolution_pickers.get(player) is not dropdown:
+                return
+            index = dropdown.get_selected()
+            if index == selected:
+                return
+            if (
+                not self._allow_reposition
+                or not dropdown.is_sensitive()
+                or index >= len(modes)
+                # The parent reconciles screen ownership after a drag, not inside the drop.
+                or self.instances[slot] != player
+            ):
+                dropdown.set_selected(selected)
+                return
+            selected = index
+            width, height = modes[index]
+            self._motion.finish()
+            self._pending_card_images.clear()
+            frame.set_ratio(width / height)
+            title = translate_template_title(template.id, template.title)
+            metadata.set_label(f"{width} × {height} · {title}")
+            self._update_slot_geometry(slot, name, (0, 0, width, height))
+            self.emit("virtual-resolution-selected", player, width, height)
+
+        picker.connect("notify::selected", on_selected)
 
     def set_active_player(self, index: int | None):
         """Highlight a player's current space without emitting activation; None clears it."""
@@ -686,6 +795,8 @@ class LayoutPreview(Gtk.Box):
         enabled = bool(enabled)
         for picker in self.tiling_pickers.values():
             picker.set_editable(enabled)
+        for picker in self.virtual_resolution_pickers.values():
+            picker.set_sensitive(enabled)
         if enabled == self._allow_reposition:
             return
         self._allow_reposition = enabled
@@ -719,19 +830,23 @@ class LayoutPreview(Gtk.Box):
         )
 
     def _can_assign_player(self, instance, target_slot):
-        return (
-            self._can_drag_player(instance)
-            and type(target_slot) is int
-            and 0 <= target_slot < len(self._slots)
-            and target_slot < len(self.instances)
-            and (
-                not self._using_tiling
-                or target_slot < sum(end - start for start, end in self.monitor_slot_ranges.values())
-            )
-            and self._slots[target_slot].cell.is_sensitive()
-            and self._slots[target_slot].button.is_sensitive()
-            and self.instances[target_slot] != instance
-        )
+        if (
+            not self._can_drag_player(instance)
+            or type(target_slot) is not int
+            or not 0 <= target_slot < len(self._slots)
+            or target_slot >= len(self.instances)
+            or (self._using_tiling and target_slot >= self._virtual_slots.stop)
+            or not self._slots[target_slot].cell.is_sensitive()
+            or not self._slots[target_slot].button.is_sensitive()
+            or self.instances[target_slot] == instance
+        ):
+            return False
+        if target_slot in self._virtual_slots and instance not in self._remote_players:
+            return False
+        if self._virtual_slots and self.instances.index(instance) in self._virtual_slots:
+            # Dragging out of a virtual screen also moves its replacement into it.
+            return self.instances[target_slot] in self._remote_players
+        return True
 
     def _is_current_slot(self, widget, slot):
         return 0 <= slot < len(self._slots) and self._slots[slot].cell is widget
@@ -1010,8 +1125,7 @@ class LayoutPreview(Gtk.Box):
         identity.append(status_row)
         content.append(identity)
 
-        x, y, width, height = geometry
-        dimensions = Gtk.Label(label=f"{width} × {height} · ({x}, {y})", ellipsize=Pango.EllipsizeMode.END)
+        dimensions = Gtk.Label(ellipsize=Pango.EllipsizeMode.END)
         dimensions.add_css_class("slot-geometry")
         dimensions.add_css_class("dim-label")
         content.append(dimensions)
@@ -1027,7 +1141,19 @@ class LayoutPreview(Gtk.Box):
         target.connect("leave", self._on_drop_leave)
         target.connect("drop", self._on_player_drop, slot)
         cell.add_controller(target)
-        location = t(
+        self._slots.append(
+            _PlayerSlot(
+                cell, button, number, name, status, status_icon, controller_icon, mouse_icon, dimensions, instance
+            )
+        )
+        self._update_slot_geometry(slot, monitor_name, geometry)
+        return cell
+
+    def _update_slot_geometry(self, slot, monitor_name, geometry):
+        widgets = self._slots[slot]
+        x, y, width, height = geometry
+        widgets.dimensions.set_label(f"{width} × {height} · ({x}, {y})")
+        widgets.location = t(
             "preview.slot_location",
             num=slot + 1,
             monitor=monitor_name,
@@ -1036,13 +1162,7 @@ class LayoutPreview(Gtk.Box):
             x=x,
             y=y,
         )
-        self._slots.append(
-            _PlayerSlot(
-                cell, button, number, name, status, status_icon, controller_icon, mouse_icon, instance, location
-            )
-        )
         self._refresh_slot(slot)
-        return cell
 
     def _refresh_slot(self, slot):
         """Refresh identity, live text and selection after either a swap or a status update."""

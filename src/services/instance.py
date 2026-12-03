@@ -167,10 +167,31 @@ if [ ! -d "/proc/$target_pid/ns" ]; then
     echo "Twinverse: instance process $target_pid is no longer running." >&2
     exit 1
 fi
+# Remote Play puts a media supervisor immediately outside Gamescope. Use its
+# Gamescope child as the environment source so attached apps see the private graph.
+if grep -zFxq 'TWINVERSE_REMOTE_PLAY=1' "/proc/$target_pid/environ" 2>/dev/null &&
+        [ "$(cat "/proc/$target_pid/comm" 2>/dev/null)" != gamescope ]; then
+    gamescope_pid=
+    for children_file in /proc/"$target_pid"/task/*/children; do
+        children=()
+        read -ra children < "$children_file" 2>/dev/null || true
+        for child in "${children[@]}"; do
+            if [ "$(cat "/proc/$child/comm" 2>/dev/null)" = gamescope ]; then
+                gamescope_pid=$child
+                break 2
+            fi
+        done
+    done
+    if [ -z "$gamescope_pid" ]; then
+        echo "Twinverse: the Remote Play instance's Gamescope process is not ready." >&2
+        exit 1
+    fi
+    target_pid=$gamescope_pid
+fi
 ns_flags=(--target "$target_pid" --preserve-credentials)
 joined_mount=
 joined_pid=
-for ns_pair in user:user mnt:mount ipc:ipc net:net pid:pid; do
+for ns_pair in user:user mnt:mount ipc:ipc net:net uts:uts pid:pid; do
     ns_file=${ns_pair%%:*}
     ns_opt=${ns_pair#*:}
     self_ns=$(readlink "/proc/self/ns/$ns_file" 2>/dev/null || true)
@@ -1824,7 +1845,7 @@ class InstanceService:
 
         env["ENABLE_GAMESCOPE_WSI"] = "1" if profile.enable_gamescope_wsi else "0"
 
-        if device_info.get("audio_device_id_for_instance"):
+        if device_info.get("audio_device_id_for_instance") and not profile.remote_play_enabled(instance_num):
             env["PULSE_SINK"] = device_info["audio_device_id_for_instance"]
             logger.info(
                 "Instance %s: Setting PULSE_SINK to '%s'.",

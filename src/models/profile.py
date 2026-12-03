@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from pathlib import PurePosixPath
-from typing import Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 from pydantic.functional_validators import field_validator, model_validator
@@ -19,11 +19,12 @@ from src.core.i18n import (
     t,
 )
 from src.core.layout import LayoutCalculator
-from src.core.tiling import TEMPLATES
+from src.core.tiling import DEFAULT_VIRTUAL_RESOLUTION, TEMPLATES
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PLAYER_NAME = "Player"
+_VirtualDimension = Annotated[int, Field(strict=True, gt=0, le=16384)]
 _DEFAULT_PLAYER_NAMES = frozenset({DEFAULT_PLAYER_NAME, *(cat["player.default_name"] for cat in TRANSLATIONS.values())})
 
 
@@ -111,6 +112,10 @@ class PlayerInstanceConfig(BaseModel):
     audio_device_name: Optional[str] = Field(default=None, alias="AUDIO_DEVICE_NAME")
     env: Optional[Dict[str, str]] = Field(default=None, alias="ENV")
     guest_ip: Optional[str] = Field(default=None, alias="GUEST_IP")
+    remote_play: bool = Field(default=False, alias="REMOTE_PLAY")
+    virtual_resolution: Optional[tuple[_VirtualDimension, _VirtualDimension]] = Field(
+        default=None, alias="VIRTUAL_RESOLUTION"
+    )
     game_mods: Optional[List[GameModConfig]] = Field(default=None, alias="GAME_MODS")
 
     @field_validator("name", mode="before")
@@ -317,6 +322,32 @@ class Profile(BaseModel):
     def layout_indices(self) -> List[int]:
         """Return selected instances in display-slot order, without changing launch order."""
         return LayoutCalculator.order_instances(self.launch_indices(), self.layout_order)
+
+    def remote_play_enabled(self, instance_idx: int) -> bool:
+        """Return the player's Steam Remote Play setting for a Gamescope launch."""
+        return (
+            self.use_gamescope
+            and 0 <= instance_idx < len(self.player_configs)
+            and self.player_configs[instance_idx].remote_play
+        )
+
+    def remote_play_players(self) -> set[int]:
+        """Return the selected instance IDs with Steam Remote Play enabled."""
+        return {index for index in self.launch_indices() if self.remote_play_enabled(index)}
+
+    def default_virtual_resolution(self) -> tuple[int, int]:
+        """Use the profile's legacy virtual dimensions for players without a preset."""
+        default_width, default_height = DEFAULT_VIRTUAL_RESOLUTION
+        width, height = self.instance_width, self.instance_height
+        return width if width and width > 0 else default_width, height if height and height > 0 else default_height
+
+    def get_virtual_resolution(self, instance_idx: int) -> tuple[int, int]:
+        """Return the saved mode for a player's virtual fullscreen display."""
+        if 0 <= instance_idx < len(self.player_configs):
+            resolution = self.player_configs[instance_idx].virtual_resolution
+            if resolution is not None:
+                return resolution
+        return self.default_virtual_resolution()
 
     def get_player_name(self, instance_idx: int) -> str:
         """Return the display name for a given zero-based instance index."""

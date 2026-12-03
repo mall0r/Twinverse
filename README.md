@@ -43,6 +43,7 @@
 - **Layout:** Choose from six templates per monitor (up to four players per display) and drag players between spaces. On KDE Plasma 6, KWin places the Gamescope windows and Twinverse restores the panel settings when the session ends.
 - **Controllers:** A physical pad belongs to one player. Other players see its owner's number (e.g. `01`) and cannot select it. The profile remembers the assignment across disconnects and restarts. The native bridge reconnects the same pad even mid-session.
 - **Audio:** Choose **Default** or a PulseAudio/PipeWire output per player. Several players can use the same output; number badges show who else has selected it without blocking selection.
+- **[Steam Remote Play](#steam-remote-play):** Give a player's stream its own audio. When no physical space is free in a fullscreen layout, the player can stream from a virtual display without a window on the host.
 
 Controller and monitor lists refresh automatically on plug or unplug; press `F5` to refresh them manually. In the controller and audio menus, a blue dot marks the current selection. A yellow dot and **(Disconnected)** mean the selection is saved but the device is absent.
 
@@ -102,6 +103,17 @@ Run `./run.sh` from the extracted source directory. It compiles GResources, inst
 2. Select each player to open **Player Setup**. Choose their controller and audio output. To move a pad to someone else, first choose **None** for its current owner. Only one player can enable **Grab mouse**.
 3. For each player marked **Not installed**, click **Install Steam**. Steam opens in desktop mode without Gamescope. Sign in to that player's account, then exit that Steam client. Once installed, **Start Player** opens just that client for setup.
 4. When all checked players are **Ready**, click **Launch Session** (`Ctrl+Enter`). Twinverse minimizes after their clients are running. **Stop Player** stops one client; **End Session** in the main window stops them all.
+
+### Steam Remote Play
+
+1. Use **Start Player** to sign in to the player's Steam and enable **Settings → Remote Play**. Pair that Steam Link device while the client is visible, then close the setup instance.
+2. Open **Session Layout → Steam Remote Play** and check the players who will stream. In **Player Setup → Audio**, leave the output on **Default** for remote-only sound or choose a device to also hear it on the host.
+3. In a **Fullscreen** layout (or **Layout Without Displays → Fullscreen** if no displays are connected), physical spaces are used first. When no space is left for a remote player, a **Virtual Display** card appears next to the physical monitors. Pick its resolution and aspect ratio from the same list on the card, then click **Launch Session**. The choice is saved per player and does not change physical monitor modes. The default is 1920 × 1080 at 60 Hz; profiles with legacy `INSTANCE_WIDTH` / `INSTANCE_HEIGHT` settings keep those dimensions for players without a selected preset.
+4. In Steam Link, choose the player's Steam host (its name ends in `twinverse-pN` when shown by the client). The Steam account, pairing, and stream settings remain in Steam.
+
+This option requires Gamescope built with PipeWire capture, Xwayland, the Twinverse native input libraries, and **PipeWire with its PulseAudio module**, **WirePlumber 0.5+**, `python3` and `pactl` on the host (also for Flatpak and AppImage). Virtual displays need a Gamescope build that advertises `--backend headless`. Local audio mirroring additionally uses `pw-cat` and `pacat`. **Start Player** is still a visible desktop launch for setup; the private audio and virtual display are used by **Launch Session**.
+
+Use **shared networking** first. Twinverse does not open firewall ports or change Steam's choice of direct versus relayed connections. If Steam Link LAN discovery does not show the right player, try closing any non-Twinverse Steam client and pairing one player at a time; Steam's standard discovery port can be occupied by another client on the same LAN address.
 
 ### Run a mod executable
 

@@ -271,7 +271,8 @@ def test_launcher_does_not_execute_when_target_is_not_a_sandbox(tmp_path):
     assert not marker.exists()
 
 
-def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeypatch, tmp_path):
+@pytest.mark.parametrize("remote_play", [False, True])
+def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeypatch, tmp_path, remote_play):
     """Keep the outer sandbox's libraries and take only display settings from its child."""
     proc = tmp_path / "proc"
     base = proc / "1000"
@@ -282,9 +283,19 @@ def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeyp
         (proc / "self/ns" / ns).symlink_to(f"{ns}:[1]")
         (base / "ns" / ns).symlink_to(f"{ns}:[2]")
     (base / "comm").write_text("gamescope\n")
-    (base / "environ").write_bytes(
-        b"DISPLAY=:0\0WAYLAND_DISPLAY=desktop\0TEST_PLAYER=two\0PULSE_SINK=player-2\0LD_LIBRARY_PATH=/player/lib\0"
-    )
+    game_env = b"DISPLAY=:0\0WAYLAND_DISPLAY=desktop\0TEST_PLAYER=two\0LD_LIBRARY_PATH=/player/lib\0"
+    audio = {"PULSE_SINK": "player-2"}
+    target = base
+    if remote_play:
+        audio = {"PULSE_SERVER": "unix:/tmp/twinverse-remote-play/run/pulse/native"}
+        target = proc / "999"
+        supervisor_children = target / "task/999/children"
+        supervisor_children.parent.mkdir(parents=True)
+        supervisor_children.write_text(base.name + " ")
+        (target / "comm").write_text("python3\n")
+        (target / "ns").symlink_to(base / "ns", target_is_directory=True)
+        (target / "environ").write_bytes(b"TWINVERSE_REMOTE_PLAY=1\0DISPLAY=:0\0")
+    (base / "environ").write_bytes(game_env + b"".join(f"{key}={value}\0".encode() for key, value in audio.items()))
     children = base / "task/1000/children"
     children.parent.mkdir(parents=True)
     children.write_text(child.name + " ")
@@ -304,7 +315,7 @@ def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeyp
     script = _NSENTER_ATTACH_SCRIPT.replace("/proc/", f"{proc}/")
 
     result = subprocess.run(
-        ["bash", "-c", script, "test-attach", base.name, str(tmp_path), "/usr/bin/env"],
+        ["bash", "-c", script, "test-attach", target.name, str(tmp_path), "/usr/bin/env"],
         capture_output=True,
         text=True,
         timeout=5,
@@ -314,7 +325,7 @@ def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeyp
     assert env == {
         "HOME": str(tmp_path),
         "TEST_PLAYER": "two",
-        "PULSE_SINK": "player-2",
+        **audio,
         "LD_LIBRARY_PATH": "/player/lib",
         "DISPLAY": ":24",
         "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-1",

@@ -78,6 +78,10 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "stage.display_one": "{count} display",
         "stage.display_many": "{count} displays",
         "stage.no_display": "No display detected",
+        "stage.no_display_mode": "LAYOUT WITHOUT DISPLAYS",
+        "stage.remote_play": "Steam Remote Play",
+        "stage.remote_play_tooltip": "Choose which players use Steam Remote Play",
+        "stage.remote_play_help": "Choose who plays remotely. Enable Remote Play and pair devices in each player's Steam settings.",
         "stage.direct_title": "Direct Steam mode",
         "stage.direct_description": (
             "Players run in independent windows. Enable Gamescope in Preferences to arrange a split-screen session."
@@ -115,6 +119,8 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "preview.capacity_badge": "{occupied} / {total} PLAYERS",
         "preview.shared_display_warning": "No dedicated display for this group; it shares {name}.",
         "preview.no_display_warning": "No display detected. Using a 1920 × 1080 preview until one is available.",
+        "preview.virtual_display_title": "Virtual Display {num}",
+        "preview.virtual_resolution_tooltip": "Resolution for {display}",
         "preview.unassigned_title": "Players without a space",
         "preview.unassigned_warning": (
             "These players have no monitor assignment. Choose a larger layout or drop them into an empty space."
@@ -157,6 +163,10 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "player.audio_section": "Audio",
         "player.audio_default": "Default",
         "player.output_device_label": "_Output device",
+        "player.remote_play_audio_help": (
+            "For Remote Play, Default sends audio only to the remote device. "
+            "Choose an output device to also hear it locally."
+        ),
         "player.network_section": "Network",
         "player.guest_ip_placeholder": "Automatic",
         "player.guest_ip_label": "_Guest IP (optional)",
@@ -233,9 +243,9 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "player.action.stopping": "Stopping…",
         "player.action.stopping_tooltip": "Waiting for this player to stop",
         "player.action.start": "Start Player",
-        "player.action.start_tooltip": "Start this player's Steam client",
+        "player.action.start_tooltip": "Open this player's Steam on the desktop",
         "player.action.install": "Install Steam",
-        "player.action.install_tooltip": "Install and configure Steam for this player",
+        "player.action.install_tooltip": "Install and configure Steam for this player on the desktop",
         # Preferences window
         "prefs.title": "Preferences",
         "prefs.tab.engine": "Engine",
@@ -315,6 +325,11 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "error.file_not_found": "Required file or command not found: {error}",
         "error.system": "System error: {error}",
         "error.launch_failed": "Could not launch: {error}",
+        "error.remote_play_host_check": "Could not check Steam Remote Play dependencies on the host.",
+        "error.remote_play_tools": "Install these tools on the host to use Steam Remote Play: {tools}.",
+        "error.remote_play_wireplumber": "Steam Remote Play requires WirePlumber 0.5 or newer on the host.",
+        "error.remote_play_headless": "The virtual display requires Gamescope with support for --backend headless.",
+        "error.remote_play_input": "Steam Remote Play requires Twinverse's native input libraries. Build or reinstall Twinverse.",
     },
     "pt_BR": {
         # General / language choices
@@ -375,6 +390,10 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "stage.display_one": "{count} monitor",
         "stage.display_many": "{count} monitores",
         "stage.no_display": "Nenhum monitor detectado",
+        "stage.no_display_mode": "LAYOUT SEM MONITORES",
+        "stage.remote_play": "Steam Remote Play",
+        "stage.remote_play_tooltip": "Escolher quais jogadores usam o Steam Remote Play",
+        "stage.remote_play_help": "Escolha quem joga remotamente. Ative o Remote Play e pareie os dispositivos nas configurações do Steam de cada jogador.",
         "stage.direct_title": "Modo Steam direto",
         "stage.direct_description": (
             "Os jogadores executam em janelas independentes. Ative o Gamescope nas Preferências "
@@ -413,6 +432,8 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "preview.capacity_badge": "{occupied} / {total} JOGADORES",
         "preview.shared_display_warning": "Sem monitor dedicado para este grupo; ele compartilha {name}.",
         "preview.no_display_warning": "Nenhum monitor detectado. Usando prévia 1920 × 1080 até que um fique disponível.",
+        "preview.virtual_display_title": "Monitor virtual {num}",
+        "preview.virtual_resolution_tooltip": "Resolução de {display}",
         "preview.unassigned_title": "Jogadores sem espaço",
         "preview.unassigned_warning": (
             "Estes jogadores não têm monitor atribuído. Escolha um layout maior ou arraste-os para um espaço vazio."
@@ -454,6 +475,10 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "player.audio_section": "Áudio",
         "player.audio_default": "Padrão",
         "player.output_device_label": "_Dispositivo de saída",
+        "player.remote_play_audio_help": (
+            "No Remote Play, Padrão envia o áudio apenas para o dispositivo remoto. "
+            "Escolha um dispositivo de saída para ouvir o áudio também localmente."
+        ),
         "player.network_section": "Rede",
         "player.guest_ip_placeholder": "Automático",
         "player.guest_ip_label": "_IP convidado (opcional)",
@@ -534,9 +559,9 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "player.action.stopping": "Parando…",
         "player.action.stopping_tooltip": "Aguardando este jogador parar",
         "player.action.start": "Iniciar Jogador",
-        "player.action.start_tooltip": "Iniciar o cliente Steam deste jogador",
+        "player.action.start_tooltip": "Abrir o Steam deste jogador na área de trabalho",
         "player.action.install": "Instalar Steam",
-        "player.action.install_tooltip": "Instalar e configurar o Steam para este jogador",
+        "player.action.install_tooltip": "Instalar e configurar o Steam para este jogador na área de trabalho",
         # Preferences window
         "prefs.title": "Preferências",
         "prefs.tab.engine": "Motor",
@@ -620,6 +645,11 @@ TRANSLATIONS: dict[ResolvedLanguage, dict[str, str]] = {
         "error.file_not_found": "Arquivo ou comando obrigatório não encontrado: {error}",
         "error.system": "Erro do sistema: {error}",
         "error.launch_failed": "Não foi possível iniciar: {error}",
+        "error.remote_play_host_check": "Não foi possível verificar as dependências do Steam Remote Play no host.",
+        "error.remote_play_tools": "Instale estas ferramentas no host para usar o Steam Remote Play: {tools}.",
+        "error.remote_play_wireplumber": "O Steam Remote Play requer WirePlumber 0.5 ou mais recente no host.",
+        "error.remote_play_headless": "O monitor virtual requer Gamescope com suporte a --backend headless.",
+        "error.remote_play_input": "O Steam Remote Play requer as bibliotecas nativas de entrada. Compile ou reinstale o Twinverse.",
     },
 }
 

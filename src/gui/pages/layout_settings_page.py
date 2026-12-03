@@ -10,7 +10,11 @@ from gi.repository import Adw, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from src.core.i18n import TRANSLATIONS, ngettext, subscribe, t
 from src.core.layout import LayoutCalculator
-from src.core.tiling import TEMPLATES, build_tiling_plan
+from src.core.tiling import (
+    DEFAULT_VIRTUAL_RESOLUTION,
+    TEMPLATES,
+    build_session_tiling_plan,
+)
 from src.gui.widgets import LayoutPreview, PlayerRow
 from src.gui.widgets.player_row import INSTANCE_IDLE
 from src.models import DEFAULT_PLAYER_NAME, PlayerInstanceConfig
@@ -52,6 +56,8 @@ class LayoutSettingsPage(Gtk.Box):
         self._layout_order = []
         self._monitor_layouts = {}
         self._tiling_plan = None
+        self._default_virtual_resolution = DEFAULT_VIRTUAL_RESOLUTION
+        self.remote_play_checks: dict[int, Gtk.CheckButton] = {}
         self._known_instance_count = 0
         self._devices_info = {}
         self._displays = []
@@ -59,7 +65,6 @@ class LayoutSettingsPage(Gtk.Box):
         self._screen_settings_sensitive = True
         self._gamescope_enabled = True
         self._network_isolation_enabled = False
-        self._preview_signature = None
         self._preview_geometry = None
         self._drag_scroll_id = 0
         self._drag_scroll_drop = None
@@ -153,18 +158,20 @@ class LayoutSettingsPage(Gtk.Box):
         self._stage_eyebrow_label = self._label(t("stage.eyebrow"), "eyebrow")
         titles.append(self._stage_eyebrow_label)
         self.stage_header.append(titles)
+        self.stage_header.append(self._build_remote_play_menu())
 
         studio.append(self.stage_header)
 
         canvas_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, vexpand=True)
         canvas_box.add_css_class("stage-surface")
         canvas_heading = Gtk.Box(spacing=8)
-        self.display_summary = self._label(t("stage.detecting_displays"), "canvas-display-count")
+        self.display_summary = self._label(t("stage.detecting_displays"), "canvas-display-count", hexpand=True)
         canvas_heading.append(self.display_summary)
         canvas_box.append(canvas_heading)
         self.layout_preview = LayoutPreview()
         self.layout_preview.connect("order-changed", self._on_layout_order_changed)
         self.layout_preview.connect("template-selected", self._on_monitor_template_selected)
+        self.layout_preview.connect("virtual-resolution-selected", self._on_virtual_resolution_selected)
         self.layout_preview.connect("player-activated", lambda _w, index: self.select_player(index))
         self.layout_preview_group = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
         self.layout_preview_group.set_child(self.layout_preview)
@@ -211,11 +218,34 @@ class LayoutSettingsPage(Gtk.Box):
         )
         self._placement_field, self._placement_field_label = self._field(t("stage.placement"), self.placement_mode_row)
         self.gamescope_settings_group.append(self._placement_field)
+        # With no connector there is no template picker; keep fullscreen selectable.
+        self._headless_mode_field, self._headless_mode_label = self._field(
+            t("stage.no_display_mode"), self.screen_mode_row
+        )
         self.screen_mode_row.connect("notify::selected", self._on_screen_mode_changed)
         self.orientation_row.connect("notify::selected", self._on_setting_changed)
         self.placement_mode_row.connect("notify::selected", self._on_setting_changed)
         studio.append(self.gamescope_settings_group)
         return studio
+
+    def _build_remote_play_menu(self):
+        self.remote_play_menu = Gtk.MenuButton(label=t("stage.remote_play"), valign=Gtk.Align.CENTER)
+        self.remote_play_menu.add_css_class("dock-select")
+        self.remote_play_menu.set_tooltip_text(t("stage.remote_play_tooltip"))
+        content = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            margin_top=10,
+            margin_bottom=10,
+            margin_start=10,
+            margin_end=10,
+        )
+        self._remote_play_help = self._label(t("stage.remote_play_help"), "dim-label", wrap=True, max_width_chars=34)
+        content.append(self._remote_play_help)
+        self._remote_play_check_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.append(self._remote_play_check_list)
+        self.remote_play_menu.set_popover(Gtk.Popover(child=content))
+        return self.remote_play_menu
 
     def _selected_mode_id(self) -> str:
         idx = self.screen_mode_row.get_selected()
@@ -322,6 +352,9 @@ class LayoutSettingsPage(Gtk.Box):
             self.displays_disabled_group.set_title(t("stage.direct_title"))
             self.displays_disabled_group.set_description(t("stage.direct_description"))
             self._drag_hint_label.set_label(t("stage.drag_hint"))
+            self.remote_play_menu.set_label(t("stage.remote_play"))
+            self.remote_play_menu.set_tooltip_text(t("stage.remote_play_tooltip"))
+            self._remote_play_help.set_label(t("stage.remote_play_help"))
 
             split_label = t("stage.split_direction")
             placement_label = t("stage.placement")
@@ -329,6 +362,9 @@ class LayoutSettingsPage(Gtk.Box):
             self.orientation_row.update_property([Gtk.AccessibleProperty.LABEL], [split_label.capitalize()])
             self._placement_field_label.set_label(placement_label)
             self.placement_mode_row.update_property([Gtk.AccessibleProperty.LABEL], [placement_label.capitalize()])
+            headless_label = t("stage.no_display_mode")
+            self._headless_mode_label.set_label(headless_label)
+            self.screen_mode_row.update_property([Gtk.AccessibleProperty.LABEL], [headless_label.capitalize()])
 
             self.screen_modes = [t("stage.mode.fullscreen"), t("stage.mode.splitscreen")]
             self.orientations = [t("stage.orientation.horizontal"), t("stage.orientation.vertical")]
@@ -346,7 +382,7 @@ class LayoutSettingsPage(Gtk.Box):
         finally:
             self._is_loading = was_loading
 
-        self._preview_signature = None
+        self._preview_geometry = None
         self._update_layout_preview()
         self._sync_roster()
 
@@ -417,6 +453,7 @@ class LayoutSettingsPage(Gtk.Box):
         self._displays = sorted(devices_info.get("displays", []), key=lambda display: display.get("id", 0))
         self._num_monitors = max(1, len(self._displays))
         self._monitor_layouts = {key: config.model_dump() for key, config in profile.monitor_layouts.items()}
+        self._default_virtual_resolution = profile.default_virtual_resolution()
         party = profile.party_indices() or [0]
         self._saved_player_configs = {
             index: config.model_copy(deep=True) for index, config in enumerate(profile.player_configs)
@@ -455,7 +492,7 @@ class LayoutSettingsPage(Gtk.Box):
         self._is_loading = False
         active = self._active_player if self._active_player in self._party_players else self._party_players[0]
         self.select_player(active, open_inspector=False)
-        self._preview_signature = None
+        self._preview_geometry = None
         self._update_layout_preview()
         self._sync_roster()
 
@@ -464,6 +501,7 @@ class LayoutSettingsPage(Gtk.Box):
         player = PlayerRow(instance_num, devices_info)
         player.set_parent_page(self)
         player.set_network_isolation_enabled(self._network_isolation_enabled)
+        player.set_remote_play_availability(self._gamescope_enabled)
         player.set_installed_games(self._installed_games)
         player.connect("settings-changed", self._on_setting_changed)
         player.connect("launch-clicked", lambda _w, number: self.emit("instance-launch-requested", number))
@@ -689,14 +727,40 @@ class LayoutSettingsPage(Gtk.Box):
         self.layout_preview.set_player_controllers(controllers, disconnected=disconnected_controllers)
         self.layout_preview.set_player_mouse_grabs(mouse_grabs)
 
-        count = len(self._displays)
+        count = len(self._displays) + (len(self._tiling_plan.virtual_players) if self._tiling_plan else 0)
         self.display_summary.set_label(
             ngettext("stage.display_one", "stage.display_many", count) if count else t("stage.no_display")
         )
 
+        self._sync_remote_play_checks(names)
         self._sync_placement_controls()
         self._sync_party_controls()
         self.emit("summary-changed")
+
+    def _sync_remote_play_checks(self, names):
+        if list(self.remote_play_checks) != self._party_players:
+            while child := self._remote_play_check_list.get_first_child():
+                self._remote_play_check_list.remove(child)
+            self.remote_play_checks.clear()
+            for instance in self._party_players:
+                check = Gtk.CheckButton()
+                check.connect("toggled", self._on_remote_play_toggled, instance)
+                self._remote_play_check_list.append(check)
+                self.remote_play_checks[instance] = check
+        for row in self.player_rows:
+            instance = row._player_num
+            check = self.remote_play_checks[instance]
+            check.set_label(f"{instance + 1:02d} · {names[instance]}")
+            check.set_active(row.is_remote_play_enabled())
+
+    def _on_remote_play_toggled(self, check, instance):
+        row = self.get_player_row(instance)
+        if row is None or self._is_loading or check.get_active() == row.is_remote_play_enabled():
+            return
+        if self._can_reposition_players():
+            row.set_remote_play_enabled(check.get_active())
+        else:
+            check.set_active(row.is_remote_play_enabled())
 
     def _can_reposition_players(self):
         return (
@@ -706,7 +770,11 @@ class LayoutSettingsPage(Gtk.Box):
         )
 
     def _sync_placement_controls(self):
-        self.layout_preview.set_reposition_enabled(self._can_reposition_players())
+        editable = self._can_reposition_players()
+        self.layout_preview.set_reposition_enabled(editable)
+        self.remote_play_menu.set_sensitive(editable)
+        for row in self.player_rows:
+            row.set_remote_play_availability(self._gamescope_enabled)
 
     def _sync_controller_exclusivity(self, *, enforce_unique: bool = False, priority_players=None):
         """Keep controller assignments unique across players and update dropdown badges."""
@@ -844,7 +912,7 @@ class LayoutSettingsPage(Gtk.Box):
         self._update_layout_preview()
         self._sync_roster()
 
-    def _update_layout_preview(self):
+    def _update_layout_preview(self, *, drag_source=None):
         self._known_instance_count = max(
             self._known_instance_count,
             max(self._party_players, default=-1) + 1,
@@ -859,35 +927,79 @@ class LayoutSettingsPage(Gtk.Box):
         mode = self._selected_mode_id()
         orientation = self._selected_orientation_id()
         allowed = self._can_reposition_players()
-        self._tiling_plan = None
-        if self._monitor_layouts:
-            self._tiling_plan = build_tiling_plan(instances, self._displays, self._monitor_layouts)
-            instances = [player for monitor in self._tiling_plan.monitors for player in monitor.players]
-            instances.extend(self._tiling_plan.unassigned)
-        templates = (
-            tuple((monitor.key, monitor.template.id) for monitor in self._tiling_plan.monitors)
-            if self._tiling_plan is not None
-            else ()
+        remote_players = tuple(
+            row._player_num
+            for row in self.player_rows
+            if self._gamescope_enabled and row.is_selected() and row.is_remote_play_enabled()
         )
-        geometry = (mode, orientation, repr(self._displays), templates)
-        signature = (tuple(instances), geometry, custom)
-        if (
-            self._preview_signature is None
-            or geometry != self._preview_geometry
-            or self.layout_preview.instances != instances
-        ):
-            if self._tiling_plan is not None:
-                self.layout_preview.configure_tiling(self._tiling_plan, allowed)
+        plan = self._tiling_plan = build_session_tiling_plan(
+            instances,
+            self._displays,
+            self._monitor_layouts,
+            remote_players=remote_players,
+            fullscreen=(mode == "fullscreen"),
+        )
+        templates = None
+        virtual_players = ()
+        if plan is not None:
+            templates = tuple((monitor.key, monitor.template.id) for monitor in plan.monitors)
+            virtual_players = tuple(plan.virtual_players)
+            instances = [player for monitor in plan.monitors for player in monitor.players]
+            instances.extend(virtual_players)
+            instances.extend(plan.unassigned)
+        geometry = (
+            mode,
+            orientation,
+            repr(self._displays),
+            templates,
+            virtual_players,
+            frozenset(remote_players) if virtual_players else None,
+        )
+        if geometry != self._preview_geometry or self.layout_preview.instances != instances:
+            if drag_source is not None:
+                # A drop can add a virtual display or change its owner. Reconcile
+                # the cards only after GTK is done with the drag source.
+                self._refresh_preview_after_drag(drag_source)
             else:
-                self.layout_preview.configure(
-                    instances, mode, orientation, self._displays, custom and allowed, allow_reposition=allowed
-                )
-        # A swap already updates the preview in place. Rebuilding here would cancel
-        # the native drag before GTK can finish the successful drop.
-        self._preview_signature = signature
-        self._preview_geometry = geometry
+                if plan is not None:
+                    self.layout_preview.configure_tiling(
+                        plan,
+                        allowed,
+                        virtual_resolutions={
+                            row._player_num: row.virtual_resolution
+                            for row in self.player_rows
+                            if row._player_num in virtual_players and row.virtual_resolution is not None
+                        },
+                        default_virtual_resolution=self._default_virtual_resolution,
+                        remote_players=remote_players,
+                    )
+                else:
+                    self.layout_preview.configure(
+                        instances, mode, orientation, self._displays, custom and allowed, allow_reposition=allowed
+                    )
+                self._preview_geometry = geometry
+        show_headless_mode = bool(remote_players) and not self._displays
+        mode_parent = self._headless_mode_field.get_parent()
+        if show_headless_mode and mode_parent is None:
+            self.gamescope_settings_group.append(self._headless_mode_field)
+        elif not show_headless_mode and mode_parent is not None:
+            self.gamescope_settings_group.remove(self._headless_mode_field)
+        virtual_capacity = (
+            remote_players
+            and plan is not None
+            and (virtual_players or any(monitor.template.id == "fullscreen" for monitor in plan.monitors))
+        )
+        self._update_num_players_limits(mode == "splitscreen" and not virtual_capacity)
+
         self.layout_preview.set_active_player(self._active_player)
         self._sync_roster()
+
+    def _refresh_preview_after_drag(self, source):
+        def on_drag_end(source, *_args):
+            source.disconnect(handler_id)
+            GLib.idle_add(self._update_layout_preview)
+
+        handler_id = source.connect("drag-end", on_drag_end)
 
     def _on_layout_order_changed(self, preview, visible_order):
         self._stop_drag_scrolling()
@@ -899,14 +1011,25 @@ class LayoutSettingsPage(Gtk.Box):
             self.placement_mode_row.set_selected(1)
         finally:
             self._is_loading = was_loading
-        if self._monitor_layouts:
+        if self._tiling_plan is not None:
             self._monitor_layouts.update(preview.get_monitor_layouts())
-        selected = set(self.get_selected_players())
-        positions = [i for i, instance in enumerate(self._layout_order) if instance in selected]
-        for position, instance in zip(positions, (player for player in visible_order if player is not None)):
+        reordered = [player for player in visible_order if player is not None]
+        visible = set(reordered)
+        # Preserve the stored positions of players who are not on the canvas.
+        positions = [i for i, instance in enumerate(self._layout_order) if instance in visible]
+        for position, instance in zip(positions, reordered):
             self._layout_order[position] = instance
         self.select_player(preview._active_player, open_inspector=False)
-        self._on_setting_changed()
+        self._update_layout_preview(drag_source=preview._drag_source)
+        self.emit("settings-changed")
+
+    def _on_virtual_resolution_selected(self, _preview, player, width, height):
+        if self._is_loading or not self._can_reposition_players():
+            return
+        row = self.get_player_row(player)
+        if row is not None:
+            row.virtual_resolution = (width, height)
+            self.emit("settings-changed")
 
     def _on_monitor_template_selected(self, preview, key, template_id):
         if not self._can_reposition_players() or template_id not in TEMPLATES:
@@ -952,12 +1075,17 @@ class LayoutSettingsPage(Gtk.Box):
 
     def set_gamescope_enabled(self, enabled):
         """Replace Gamescope-only controls with the direct-mode explanation."""
+        was_blocked = bool(self.get_layout_error())
         self._gamescope_enabled = enabled
+        self.remote_play_menu.set_visible(enabled)
         self.gamescope_settings_group.set_visible(enabled)
         self.layout_preview_group.set_visible(enabled)
         self.displays_disabled_group.set_visible(not enabled)
         if not self._is_loading:
-            self._sync_placement_controls()
+            self._update_layout_preview()
+            if was_blocked != bool(self.get_layout_error()):
+                # Recheck launch readiness without reporting a second profile edit.
+                self.emit("verification-completed")
 
     def set_network_isolation_enabled(self, enabled):
         """Reflect the global network isolation preference in every player's inspector."""

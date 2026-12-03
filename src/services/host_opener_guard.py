@@ -169,14 +169,21 @@ case "${MANGOHUD_CONFIGFILE:-}" in
         unset MANGOHUD_CONFIGFILE
         ;;
 esac
-if [ -n "${GAMESCOPE_LIMITER_FILE:-}" ] && [ -n "${PRESSURE_VESSEL_FILESYSTEMS_RO:-}" ]; then
+_tw_media_runtime=""
+if [ "${TWINVERSE_REMOTE_PLAY:-}" = 1 ]; then
+    _tw_media_runtime=/tmp/twinverse-remote-play/run
+    unset PULSE_SERVER PIPEWIRE_RUNTIME_DIR PIPEWIRE_REMOTE
+fi
+if [ -n "${PRESSURE_VESSEL_FILESYSTEMS_RO:-}" ] &&
+   { [ -n "${GAMESCOPE_LIMITER_FILE:-}" ] || [ -n "$_tw_media_runtime" ]; }; then
     _tw_clean_pv=""
     _tw_old_ifs=$IFS
     IFS=':'
     set -f
     for _tw_entry in $PRESSURE_VESSEL_FILESYSTEMS_RO; do
         [ -n "$_tw_entry" ] || continue
-        [ "$_tw_entry" = "$GAMESCOPE_LIMITER_FILE" ] && continue
+        [ "$_tw_entry" = "${GAMESCOPE_LIMITER_FILE:-}" ] && continue
+        [ "$_tw_entry" = "$_tw_media_runtime" ] && continue
         _tw_clean_pv="${_tw_clean_pv:+${_tw_clean_pv}:}$_tw_entry"
     done
     set +f
@@ -194,6 +201,7 @@ unset \
     TWINVERSE_PHYSICAL_BRIDGE \
     TWINVERSE_HIDRAW_FILTER \
     TWINVERSE_SHARE_REMOTE_PLAY_PORT \
+    TWINVERSE_REMOTE_PLAY \
     TWINVERSE_INSTANCE \
     TWINVERSE_ORIGINAL_BASH_ENV \
     steam_master_ipc_name_override \
@@ -205,6 +213,7 @@ unset \
     _tw_remote \
     _tw_clean_preload \
     _tw_clean_pv \
+    _tw_media_runtime \
     _tw_old_ifs \
     _tw_entry
 exec __REAL_TARGET__ "$@"
