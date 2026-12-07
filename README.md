@@ -117,7 +117,7 @@ Use **shared networking** first. Twinverse does not open firewall ports or chang
 
 ### Run a mod executable
 
-In **Player Setup → Mods**, add the Steam game, then choose **Add Executable** on its card. Start that player’s instance and use the play button next to the file. The game itself can stay closed. Windows executables use the Proton tool, Steam Linux Runtime and prefix selected for that game in the player’s Steam. If Twinverse cannot determine the tool, select an installed Proton in that player’s **Properties → Compatibility** and try again.
+In **Player Setup → Mods**, add the Steam game, then choose **Add Executable** on its card. Start that player’s instance and use the play button next to the file. The game itself can stay closed. The tool's window opens on the local desktop, even when the player uses a Remote Play virtual display. Windows executables use the Proton tool, Steam Linux Runtime and prefix selected for that game in the player’s Steam. If Twinverse cannot determine the tool, select an installed Proton in that player’s **Properties → Compatibility** and try again.
 
 Executables already in the game directory or the player’s home are used in place. Files chosen elsewhere are copied individually into the player’s home. For a tool with sibling files, import the whole folder with the Mods folder button first and select the executable from there. When those files are mounted as a mod layer, the executable runs from the merged game directory.
 

@@ -105,7 +105,7 @@ Execute `./run.sh` no diretório do código-fonte extraído. O script compila os
 
 ### Executar um programa de mod
 
-Em **Configuração do jogador → Mods**, adicione o jogo da Steam e clique em **Adicionar Executável** no cartão do jogo. Inicie a instância do jogador e use o botão de executar ao lado do arquivo. O jogo pode ficar fechado. Executáveis Windows usam o Proton, o Steam Linux Runtime e o prefixo configurados para aquele jogo na Steam do jogador. Se o Twinverse não conseguir identificar a versão, selecione um Proton instalado em **Propriedades → Compatibilidade** na Steam do jogador e tente novamente.
+Em **Configuração do jogador → Mods**, adicione o jogo da Steam e clique em **Adicionar Executável** no cartão do jogo. Inicie a instância do jogador e use o botão de executar ao lado do arquivo. O jogo pode ficar fechado. A janela do programa abre no desktop local, mesmo quando o jogador usa um monitor virtual do Remote Play. Executáveis Windows usam o Proton, o Steam Linux Runtime e o prefixo configurados para aquele jogo na Steam do jogador. Se o Twinverse não conseguir identificar a versão, selecione um Proton instalado em **Propriedades → Compatibilidade** na Steam do jogador e tente novamente.
 
 Os executáveis que já estão na pasta do jogo ou na pasta pessoal do jogador são usados no local. Arquivos escolhidos de outras pastas são copiados individualmente para a pasta pessoal do jogador. Se o programa precisar de outros arquivos na mesma pasta, importe a pasta inteira pelo botão de pasta dos Mods e selecione o executável de lá. Quando esses arquivos estiverem montados como sobreposição de mods, o executável roda na pasta do jogo com a sobreposição aplicada.
 

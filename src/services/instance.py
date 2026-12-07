@@ -157,8 +157,8 @@ exit 1
 """
 
 # Enter the live bwrap namespaces without creating new mounts or input devices.
-# With no command this is an interactive terminal on the host display; an
-# attached executable instead gets the sandbox's app environment.
+# Standalone mod tools and interactive terminals use the host desktop, not
+# the Gamescope display used by Steam and the game.
 _NSENTER_ATTACH_SCRIPT = r"""
 target_pid=$1
 sandbox_home=$2
@@ -167,16 +167,29 @@ if [ ! -d "/proc/$target_pid/ns" ]; then
     echo "Twinverse: instance process $target_pid is no longer running." >&2
     exit 1
 fi
-# Remote Play puts a media supervisor immediately outside Gamescope. Use its
-# Gamescope child as the environment source so attached apps see the private graph.
-if grep -zFxq 'TWINVERSE_REMOTE_PLAY=1' "/proc/$target_pid/environ" 2>/dev/null &&
-        [ "$(cat "/proc/$target_pid/comm" 2>/dev/null)" != gamescope ]; then
+is_gamescope_process() {
+    local exe comm
+    # Gamescope can rename its main thread (e.g. to gamescope-wl).
+    if exe=$(readlink "/proc/$1/exe" 2>/dev/null); then
+        case "${exe##*/}" in
+            gamescope|"gamescope (deleted)") return 0 ;;
+        esac
+    fi
+    IFS= read -r comm 2>/dev/null < "/proc/$1/comm" || return 1
+    [[ "$comm" = gamescope || "$comm" = gamescope-wl ]]
+}
+
+# An interactive terminal can still inspect the private media graph. Mod
+# launchers use the outer sandbox environment from before streaming setup.
+if [ "$#" -eq 0 ] &&
+        grep -zFxq 'TWINVERSE_REMOTE_PLAY=1' "/proc/$target_pid/environ" 2>/dev/null &&
+        ! is_gamescope_process "$target_pid"; then
     gamescope_pid=
     for children_file in /proc/"$target_pid"/task/*/children; do
         children=()
-        read -ra children < "$children_file" 2>/dev/null || true
+        read -ra children 2>/dev/null < "$children_file" || true
         for child in "${children[@]}"; do
-            if [ "$(cat "/proc/$child/comm" 2>/dev/null)" = gamescope ]; then
+            if is_gamescope_process "$child"; then
                 gamescope_pid=$child
                 break 2
             fi
@@ -210,14 +223,12 @@ if [ "$#" -gt 0 ]; then
     # Use the outer sandbox for PATH/libraries and per-player overrides. Do not
     # apply any of these variables (especially LD_PRELOAD) to host-side nsenter.
     app_env=("HOME=$sandbox_home")
-    IFS= read -r comm < "/proc/$target_pid/comm" || exit 1
     while IFS= read -r -d '' entry; do
         key=${entry%%=*}
         case "$key" in
             HOME|BASH_ENV|ENV|PWD|OLDPWD|SHLVL) continue ;;
-            DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|GAMESCOPE_WAYLAND_DISPLAY|GAMESCOPE_LIMITER_FILE|STEAM_GAME_DISPLAY_*)
-                [ "$comm" = gamescope ] && continue
-                ;;
+            DISPLAY|WAYLAND_DISPLAY|WAYLAND_SOCKET|XAUTHORITY|XDG_RUNTIME_DIR|XDG_SESSION_TYPE) continue ;;
+            GAMESCOPE_*|STEAM_GAME_DISPLAY_*|TWINVERSE_REMOTE_PLAY|DESKTOP_STARTUP_ID|XDG_ACTIVATION_TOKEN) continue ;;
         esac
         [[ "$entry" = *=* ]] && app_env+=("$entry")
     done < "/proc/$target_pid/environ" || {
@@ -225,41 +236,13 @@ if [ "$#" -gt 0 ]; then
         exit 1
     }
 
-    if [ "$comm" = gamescope ]; then
-        # Gamescope itself has the host display. Find the environment it passed
-        # to Steam (or its reaper), but do not copy Steam-runtime library paths.
-        queue=("$target_pid")
-        found=
-        for ((i = 0; i < ${#queue[@]}; i++)); do
-            pid=${queue[i]}
-            if [ "$pid" != "$target_pid" ] && [ -r "/proc/$pid/environ" ]; then
-                graphics=()
-                gamescope_display=
-                while IFS= read -r -d '' entry; do
-                    case "$entry" in
-                        GAMESCOPE_WAYLAND_DISPLAY=?*) gamescope_display=1; graphics+=("$entry") ;;
-                        DISPLAY=*|WAYLAND_DISPLAY=*|XAUTHORITY=*|GAMESCOPE_LIMITER_FILE=*|STEAM_GAME_DISPLAY_*=*)
-                            graphics+=("$entry") ;;
-                    esac
-                done < "/proc/$pid/environ" 2>/dev/null
-                if [ -n "$gamescope_display" ]; then
-                    app_env+=("${graphics[@]}")
-                    found=1
-                    break
-                fi
-            fi
-            for children_file in /proc/"$pid"/task/*/children; do
-                [ -r "$children_file" ] || continue
-                children=()
-                read -ra children < "$children_file" 2>/dev/null || true
-                queue+=("${children[@]}")
-            done
-        done
-        if [ -z "$found" ]; then
-            echo "Twinverse: could not locate this instance's Gamescope display." >&2
-            exit 1
+    # flatpak-spawn --host also supplies the host X11 credentials, which
+    # aren't necessarily visible to Twinverse itself on Wayland.
+    for key in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR XDG_SESSION_TYPE; do
+        if [ -n "${!key:-}" ]; then
+            app_env+=("$key=${!key}")
         fi
-    fi
+    done
     exec nsenter "${ns_flags[@]}" -- /usr/bin/env -i -- "${app_env[@]}" "$@"
 fi
 

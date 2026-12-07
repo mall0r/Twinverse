@@ -272,8 +272,9 @@ def test_launcher_does_not_execute_when_target_is_not_a_sandbox(tmp_path):
 
 
 @pytest.mark.parametrize("remote_play", [False, True])
-def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeypatch, tmp_path, remote_play):
-    """Keep the outer sandbox's libraries and take only display settings from its child."""
+@pytest.mark.parametrize("wayland", [False, True])
+def test_mod_launcher_uses_local_desktop_and_outer_sandbox(monkeypatch, tmp_path, remote_play, wayland):
+    """Run on the local desktop without opting into the player's streaming environment."""
     proc = tmp_path / "proc"
     base = proc / "1000"
     child = proc / "1001"
@@ -282,54 +283,58 @@ def test_attach_uses_gamescope_child_display_without_steam_library_paths(monkeyp
     for ns in ("mnt", "pid", "ipc", "net", "user"):
         (proc / "self/ns" / ns).symlink_to(f"{ns}:[1]")
         (base / "ns" / ns).symlink_to(f"{ns}:[2]")
-    (base / "comm").write_text("gamescope\n")
-    game_env = b"DISPLAY=:0\0WAYLAND_DISPLAY=desktop\0TEST_PLAYER=two\0LD_LIBRARY_PATH=/player/lib\0"
-    audio = {"PULSE_SINK": "player-2"}
-    target = base
-    if remote_play:
-        audio = {"PULSE_SERVER": "unix:/tmp/twinverse-remote-play/run/pulse/native"}
-        target = proc / "999"
-        supervisor_children = target / "task/999/children"
-        supervisor_children.parent.mkdir(parents=True)
-        supervisor_children.write_text(base.name + " ")
-        (target / "comm").write_text("python3\n")
-        (target / "ns").symlink_to(base / "ns", target_is_directory=True)
-        (target / "environ").write_bytes(b"TWINVERSE_REMOTE_PLAY=1\0DISPLAY=:0\0")
-    (base / "environ").write_bytes(game_env + b"".join(f"{key}={value}\0".encode() for key, value in audio.items()))
+    (base / "comm").write_text("python3\n" if remote_play else "gamescope-wl\n")
+    player_env = (
+        b"DISPLAY=:24\0WAYLAND_DISPLAY=player-wayland\0WAYLAND_SOCKET=12\0"
+        b"XAUTHORITY=/player/Xauthority\0XDG_RUNTIME_DIR=/player/run\0"
+        b"GAMESCOPE_WAYLAND_DISPLAY=gamescope-1\0GAMESCOPE_LIMITER_FILE=/private/limiter\0"
+        b"TEST_PLAYER=two\0LD_LIBRARY_PATH=/player/lib\0PULSE_SERVER=unix:/desktop/pulse/native\0"
+    )
+    (base / "environ").write_bytes(player_env + (b"TWINVERSE_REMOTE_PLAY=1\0" if remote_play else b""))
     children = base / "task/1000/children"
     children.parent.mkdir(parents=True)
     children.write_text(child.name + " ")
-    child.mkdir()
+    (child / "ns").mkdir(parents=True)
+    (child / "comm").write_text("gamescope-wl\n" if remote_play else "steam\n")
     (child / "environ").write_bytes(
-        b"DISPLAY=:24\0GAMESCOPE_WAYLAND_DISPLAY=gamescope-1\0GAMESCOPE_LIMITER_FILE=/private/limiter\0"
-        b"LD_LIBRARY_PATH=/steam/private-lib\0"
+        b"DISPLAY=:25\0GAMESCOPE_WAYLAND_DISPLAY=gamescope-2\0LD_LIBRARY_PATH=/steam/private-lib\0"
+        b"PULSE_SERVER=unix:/tmp/twinverse-remote-play/run/pulse/native\0"
     )
     nsenter = tmp_path / "nsenter"
     nsenter.write_text(
-        '#!/bin/sh\ncase " $* " in *" --mount "*" --pid "*) ;; *) exit 3 ;; esac\n'
+        '#!/bin/sh\ncase " $* " in *" --target 1000 "*" --mount "*" --pid "*) ;; *) exit 3 ;; esac\n'
         'while [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n'
     )
     nsenter.chmod(0o700)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setenv("TWINVERSE_TEST_HOST_ONLY", "must not leak")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    desktop = {
+        "DISPLAY": ":0",
+        "XAUTHORITY": "/desktop/Xauthority",
+        "XDG_RUNTIME_DIR": "/desktop/run",
+        "XDG_SESSION_TYPE": "wayland" if wayland else "x11",
+    }
+    if wayland:
+        desktop["WAYLAND_DISPLAY"] = "desktop-wayland"
+    for key, value in desktop.items():
+        monkeypatch.setenv(key, value)
     script = _NSENTER_ATTACH_SCRIPT.replace("/proc/", f"{proc}/")
 
     result = subprocess.run(
-        ["bash", "-c", script, "test-attach", target.name, str(tmp_path), "/usr/bin/env"],
+        ["bash", "-c", script, "test-attach", base.name, str(tmp_path), "/usr/bin/env"],
         capture_output=True,
         text=True,
         timeout=5,
-        check=True,
     )
+    assert result.returncode == 0, result.stderr
     env = dict(line.split("=", 1) for line in result.stdout.splitlines())
     assert env == {
         "HOME": str(tmp_path),
         "TEST_PLAYER": "two",
-        **audio,
         "LD_LIBRARY_PATH": "/player/lib",
-        "DISPLAY": ":24",
-        "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-1",
-        "GAMESCOPE_LIMITER_FILE": "/private/limiter",
+        "PULSE_SERVER": "unix:/desktop/pulse/native",
+        **desktop,
     }
 
 
